@@ -282,7 +282,7 @@ def _cancellation_page(database, context, cid, b, f, values=None, message=''):
     <option value="no_refund">No refund — retain payments</option></select>
     <label>Refund to be processed later (€)</label><input name="refund_amount" type="number" min="0" max="{paid:.2f}" step="0.01" required value="{esc(values.get("refund_amount", "0.00"))}"><small id="refund-guidance">Choose a refund decision.</small>
     <label>Financial explanation</label><textarea name="financial_note" required>{esc(values.get("financial_note", ""))}</textarea>
-    <label style="display:inline-flex;align-items:center;justify-content:flex-start;gap:8px;width:auto;max-width:100%;cursor:pointer"><input type="checkbox" name="acknowledge" value="yes" required style="width:22px;height:22px;min-width:22px;flex:0 0 22px;margin:0;cursor:pointer"> <span>I authorise cancellation and release of all Elements</span></label>
+    <label class="authorisation-check"><input type="checkbox" name="acknowledge" value="yes" required><span>I authorise cancellation and release of all Elements</span></label>
     <p><button>Confirm Permanent Cancellation</button> <a href="{booking_path(database,cid,booking_id)}">Go back</a></p>
     </form></div>'''
     for decision in ('full_refund', 'partial_refund', 'no_refund'):
@@ -536,7 +536,7 @@ def register_booking_routes(app) -> None:
                f'<label>Refund date</label><input type="date" name="refund_date" value="{_local_today().isoformat()}" required>'
                f'<label>Refund method</label><input name="method" required><label>Transaction reference</label><input name="reference" required>'
                f'<label>Notes</label><textarea name="notes"></textarea>'
-               f'<label><input type="checkbox" name="acknowledge" value="yes" required> I confirm this refund has already been made outside DBS.</label>'
+               f'<label class="authorisation-check"><input type="checkbox" name="acknowledge" value="yes" required><span>I confirm this refund has already been made outside DBS.</span></label>'
                f'<p><button>Record Completed Refund</button></p></form>' if refundable>0 else '<p>No further approved refund remains to record.</p>')+'</div>') if cancellation else ''
         body = f'''<h1>Booking {esc(b['reference'])}</h1><p><a href="/operations/bookings">← Bookings</a> &nbsp; <a href="/availability/calendar-v2?start={esc(b['arrival_date'])}">Return to Master Calendar</a></p>{notice}
         <div class="grid"><div class="card"><h2>Customer</h2><p><strong>{esc((str(b['first_name'] or '')+' '+str(b['last_name'] or '')).strip() or 'Customer')}</strong><br>{esc(b['email'] or '—')}<br>{esc(b['phone'] or '—')}</p></div>

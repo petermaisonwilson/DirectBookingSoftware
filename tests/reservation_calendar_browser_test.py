@@ -11,6 +11,19 @@ from operational_concurrency_test import OperationalJourneyTests
 from online.app import COOKIE_NAME
 
 
+def authorise_inline(page):
+    label = page.locator('label.authorisation-check')
+    checkbox = label.locator('input[type="checkbox"]')
+    text = label.locator('span')
+    box, caption = checkbox.bounding_box(), text.bounding_box()
+    assert box and caption
+    assert 0 <= caption['x'] - (box['x'] + box['width']) <= 12
+    assert abs(box['y'] + box['height']/2 - caption['y'] - caption['height']/2) < 3
+    assert box['width'] <= 24
+    text.click()
+    assert checkbox.is_checked()
+
+
 def main():
     fixture = OperationalJourneyTests()
     fixture.setUp()
@@ -177,7 +190,7 @@ def main():
             page.locator('[name="replacement_amount"]').fill('150')
             page.locator('[name="payment_method_id"]').select_option(str(fixture.cash))
             page.locator('[name="reference"]').fill('Correct receipt')
-            page.locator('[name="acknowledge"]').check()
+            authorise_inline(page)
             page.get_by_role('button',name='Save Payment Correction',exact=True).click()
             page.wait_for_url(re.compile(rf'/operations/reservations/{finance_rid}\?'))
             assert 'Voided: Browser payment typo' in page.locator('main').inner_text()
@@ -203,7 +216,7 @@ def main():
                 if decision=='partial_refund':amount.fill('50')
                 page.locator('[name="reason"]').fill('Browser cancellation')
                 page.locator('[name="financial_note"]').fill('Approved customer choice')
-                page.locator('[name="acknowledge"]').check()
+                authorise_inline(page)
                 page.get_by_role('button',name='Confirm Permanent Cancellation',exact=True).click()
                 page.wait_for_url(re.compile(rf'/operations/reservations/{finance_rid}\?'))
                 assert 'Cancelled — permanent' in page.locator('main').inner_text()

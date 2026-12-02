@@ -55,6 +55,8 @@ def css() -> str:
     h1,h2,h3 { margin-top:0; }
     label { display:block; font-weight:bold; margin:10px 0 5px; }
     input, select { width:100%; padding:9px; border:1px solid #aeb8c4; border-radius:6px; background:white; }
+    label.authorisation-check { display:inline-flex; align-items:center; justify-content:flex-start; gap:8px; width:auto; max-width:100%; cursor:pointer; }
+    label.authorisation-check > input[type="checkbox"] { width:22px; height:22px; min-width:22px; flex:0 0 22px; margin:0; padding:0; cursor:pointer; }
     button, .button { display:inline-block; background:#225d8f; color:white; border:0; border-radius:6px; padding:9px 13px; cursor:pointer; text-decoration:none; }
     button.secondary, .button.secondary { background:#5b6570; }
     button.warning { background:#9a6700; }

@@ -47,7 +47,7 @@ def correction_page(database, context, cid, rid, pid, values=None, message=''):
     <label>Replacement payment date</label><input type="date" name="payment_date" value="{esc(values.get('payment_date',payment['payment_date']))}">
     <label>Replacement method</label><select name="payment_method_id">{options}</select>
     <label>Replacement reference</label><input name="reference" value="{esc(values.get('reference',''))}">
-    <label><input type="checkbox" name="acknowledge" value="yes" required> I authorise this correction of the recorded payment.</label>
+    <label class="authorisation-check"><input type="checkbox" name="acknowledge" value="yes" required><span>I authorise this correction of the recorded payment.</span></label>
     <p><button>Save Payment Correction</button></p></form></div>'''
     return layout('Correct Payment',body,context)
 
