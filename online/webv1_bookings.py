@@ -398,7 +398,10 @@ def register_booking_routes(app) -> None:
         payments = rows(database, 'SELECT * FROM booking_payments WHERE company_id=:q203_0 AND booking_id=:q203_1 ORDER BY payment_date,id', (cid, booking_id))
         financials = booking_financials(database, cid, booking_id)
         paid = financials['paid']; balance = financials['outstanding']
+        excess = round(max(0.0,paid-financials['total']),2)
         notice = '<div class="ok">Booking created from Enquiry. Prices are now frozen.</div>' if created else (f'<div class="ok">{esc(message)}</div>' if message else '')
+        if excess:
+            notice += f'<div class="error">Recorded payments exceed the current booking total by {_money(excess)}. Review the booking account; no further payment can be recorded.</div>'
         amendment_rows = rows(database, 'SELECT * FROM booking_amendments WHERE company_id=:q204_0 AND booking_id=:q204_1 ORDER BY id', (cid, booking_id))
         latest_amendment = {}
         for ar in amendment_rows:
@@ -547,7 +550,7 @@ def register_booking_routes(app) -> None:
         {'' if cancelled else f'<p><a class="button" href="{booking_path(database,cid,booking_id)}/edit">Edit / Recalculate Elements</a></p>'}
         {'<div class="card"><h2>Accommodation locked</h2><p>This booking is permanently cancelled. Financial records and history remain accessible.</p></div>' if cancelled else ''}
         <div class="card"><h2>Frozen Booking</h2>{element_html}<p class="muted">Each element is shown from its own frozen snapshot. Later Setup price changes do not alter this Booking.</p></div>
-        <div class="card"><h2>Payments</h2><table><thead><tr><th>Date</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th><th>Correction</th></tr></thead><tbody>{payment_rows}</tbody></table><h3>Record payment</h3><form method="post" action="{booking_path(database,cid,booking_id)}/payments"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><div class="grid"><div><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" value="{balance:.2f}" required></div><div><label>Date</label><input name="payment_date" type="date" value="{_local_today().isoformat()}" required></div><div><label>Method</label><select name="payment_method_id" required>{''.join(f'<option value="{int(m["id"])}">{esc(m["name"])}</option>' for m in rows(database,'SELECT * FROM payment_method_definitions WHERE company_id=:q235_0 AND active=1 ORDER BY display_order,name',(cid,)))}</select></div><div><label>Reference</label><input name="reference"></div></div><label>Notes</label><input name="notes"><p><button>Record Payment</button></p></form></div>
+        <div class="card"><h2>Payments</h2><table><thead><tr><th>Date</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th><th>Correction</th></tr></thead><tbody>{payment_rows}</tbody></table><h3>Record payment</h3><form method="post" action="{booking_path(database,cid,booking_id)}/payments"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><div class="grid"><div><label>Amount</label><input name="amount" type="number" min="0.01" max="{balance:.2f}" step="0.01" value="{balance:.2f}" {"disabled" if balance<=0 else "required"}></div><div><label>Date</label><input name="payment_date" type="date" value="{_local_today().isoformat()}" required></div><div><label>Method</label><select name="payment_method_id" required>{''.join(f'<option value="{int(m["id"])}">{esc(m["name"])}</option>' for m in rows(database,'SELECT * FROM payment_method_definitions WHERE company_id=:q235_0 AND active=1 ORDER BY display_order,name',(cid,)))}</select></div><div><label>Reference</label><input name="reference"></div></div><label>Notes</label><input name="notes"><p><button {"disabled" if balance<=0 else ""}>Record Payment</button></p></form></div>
         <div class="card"><h2>Booking History</h2><table><thead><tr><th>When</th><th>Who</th><th>What happened</th></tr></thead><tbody>{history_rows}</tbody></table></div>'''
         return layout(f'Booking {b["reference"]}', body, context)
 
@@ -686,12 +689,15 @@ def register_booking_routes(app) -> None:
         method=one(database,'SELECT * FROM payment_method_definitions WHERE company_id=:q207_0 AND id=:q207_1 AND active=1',(cid,method_id))
         if method is None: return RedirectResponse(f'{booking_path(database,cid,booking_id)}?message=Choose+an+active+Payment+Method',303)
         if str(method['method_type'])=='card': return RedirectResponse(f'{booking_path(database,cid,booking_id)}?message=Card+provider+connection+is+not+configured+yet',303)
-        with database.reservation_write_transaction(cid) as c:
-            payment_id = insert_financial(c, 'booking_payments', cid, booking_id, amount, payment_date, str(method['name']), str(data.get('reference','')).strip(), str(data.get('notes','')).strip(), context['user_id'], iso_now())
-            total=float(execute_sql(c, 'SELECT total_amount FROM bookings WHERE id=:q236_0 AND company_id=:q236_1',(booking_id,cid)).fetchone()['total_amount'])
-            paid=booking_financials(database,cid,booking_id,connection=c)['paid']
-            sync_payment_status(database,cid,booking_id,connection=c,context=context)
-            audit(database, context, cid, 'BOOKING_PAYMENT_RECORDED', 'booking', booking_id, after={'payment_id': payment_id, 'amount': amount, 'payment_date': payment_date, 'method': str(method['name']), 'reference': str(data.get('reference', '')).strip()}, connection=c)
+        try:
+            with database.reservation_write_transaction(cid) as c:
+                payment_id = insert_financial(c, 'booking_payments', cid, booking_id, amount, payment_date, str(method['name']), str(data.get('reference','')).strip(), str(data.get('notes','')).strip(), context['user_id'], iso_now())
+                total=float(execute_sql(c, 'SELECT total_amount FROM bookings WHERE id=:q236_0 AND company_id=:q236_1',(booking_id,cid)).fetchone()['total_amount'])
+                paid=booking_financials(database,cid,booking_id,connection=c)['paid']
+                sync_payment_status(database,cid,booking_id,connection=c,context=context)
+                audit(database, context, cid, 'BOOKING_PAYMENT_RECORDED', 'booking', booking_id, after={'payment_id': payment_id, 'amount': amount, 'payment_date': payment_date, 'method': str(method['name']), 'reference': str(data.get('reference', '')).strip()}, connection=c)
+        except ValueError as exc:
+            return HTMLResponse(layout('Payment not recorded',f'<div class="error" role="alert">{esc(str(exc))}</div><p><a href="{booking_path(database,cid,booking_id)}">Return to Booking</a></p>',context),400)
         return RedirectResponse(f'{booking_path(database,cid,booking_id)}?message=Payment+recorded', 303)
 
 

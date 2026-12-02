@@ -188,7 +188,7 @@ _FINANCIAL_FIELDS = {
 }
 
 
-def insert_financial(connection, table, company_id, booking_id, *values):
+def insert_financial(connection, table, company_id, booking_id, *values, replaces_payment_id=None):
     """One write boundary for finance records; every row owns its reservation ID."""
     fields = _FINANCIAL_FIELDS.get(table)
     if fields is None or len(fields) != len(values):
@@ -200,6 +200,26 @@ def insert_financial(connection, table, company_id, booking_id, *values):
     for field in ('amount', 'refund_amount', 'retained_amount', 'old_booking_total', 'new_booking_total', 'manual_discount'):
         if field in data:
             data[field] = finite_amount(data[field], field.replace('_', ' '))
+    if table == 'booking_payments':
+        # Every receipt writer uses this boundary inside the shared tenant lock.
+        # A correction may replace an existing receipt, but must not count both.
+        financials = reservation_financials(connection, company_id, int(master['id']))
+        restored = 0.0
+        if replaces_payment_id is not None:
+            original = execute_sql(connection,
+                'SELECT p.amount FROM booking_payments p WHERE p.company_id=:tenant AND p.booking_id=:booking '
+                'AND p.reservation_id=:reservation AND p.id=:payment AND NOT EXISTS '
+                '(SELECT 1 FROM booking_payment_voids v WHERE v.company_id=p.company_id AND v.payment_id=p.id)',
+                (company_id,booking_id,master['id'],int(replaces_payment_id))).fetchone()
+            if original is None:
+                raise ValueError('The payment being corrected is missing or already voided.')
+            restored = finite_amount(original['amount'])
+        available = round(max(0.0,financials['total']-financials['paid']+restored),2)
+        data['amount'] = round(data['amount'],2)
+        if data['amount'] <= 0 or data['amount'] > available:
+            raise ValueError(f'Payment cannot exceed the outstanding balance of {available:.2f} {master["currency"]}.')
+    elif replaces_payment_id is not None:
+        raise ValueError('Only a payment may replace a receipt.')
     data.update(company_id=company_id, booking_id=booking_id, reservation_id=master['id'])
     columns = ('company_id', 'booking_id', 'reservation_id', *fields)
     return int(insert_sql(connection, f'INSERT INTO {table}(' + ','.join(columns) + ') VALUES (' +

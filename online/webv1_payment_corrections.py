@@ -29,6 +29,8 @@ def correction_page(database, context, cid, rid, pid, values=None, message=''):
     with database.connect() as c:
         payment = payment_for(c,cid,rid,pid)
         void = execute_sql(c,'SELECT reason FROM booking_payment_voids WHERE company_id=:tenant AND payment_id=:payment',(cid,pid)).fetchone()
+        financials = booking_financials(database,cid,int(payment['booking_id']),connection=c)
+        replacement_limit = round(max(0.0,financials['total']-financials['paid']+float(payment['amount'])),2)
     if void:
         raise HTTPException(status_code=409, detail='This payment has already been voided')
     options = '<option value="">Choose a method for a replacement</option>' + ''.join(
@@ -43,7 +45,7 @@ def correction_page(database, context, cid, rid, pid, values=None, message=''):
     <form method="post"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
     <label>Correction reason (required)</label><textarea name="reason" required>{esc(values.get('reason',''))}</textarea>
     <h2>Optional replacement payment</h2><p>Leave the amount blank to void only. To correct the receipt, enter the replacement below; both actions will be saved together.</p>
-    <label>Replacement amount (€)</label><input type="number" name="replacement_amount" min="0.01" step="0.01" value="{esc(values.get('replacement_amount',''))}">
+    <label>Replacement amount (€), maximum {replacement_limit:.2f}</label><input type="number" name="replacement_amount" min="0.01" max="{replacement_limit:.2f}" step="0.01" value="{esc(values.get('replacement_amount',''))}">
     <label>Replacement payment date</label><input type="date" name="payment_date" value="{esc(values.get('payment_date',payment['payment_date']))}">
     <label>Replacement method</label><select name="payment_method_id">{options}</select>
     <label>Replacement reference</label><input name="reference" value="{esc(values.get('reference',''))}">
@@ -88,7 +90,7 @@ def correct_payment(database, context, cid, rid, pid, data):
             if method is None or method['method_type']=='card':
                 raise ValueError('Choose an active payment method. Card-provider recording is not configured.')
             replacement = insert_financial(c,'booking_payments',cid,bid,amount,str(data['payment_date']),str(method['name']),
-                str(data.get('reference','')).strip(),f'Replacement for payment #{pid}: {reason}',context['user_id'],now)
+                str(data.get('reference','')).strip(),f'Replacement for payment #{pid}: {reason}',context['user_id'],now,replaces_payment_id=pid)
         execute_sql(c,'INSERT INTO booking_payment_voids(payment_id,company_id,booking_id,reservation_id,replacement_payment_id,reason,created_by_user_id,created_at) '
             'VALUES (:payment,:tenant,:booking,:reservation,:replacement,:reason,:staff,:created)',
             (pid,cid,bid,rid,replacement,reason,context['user_id'],now))

@@ -1012,6 +1012,54 @@ class OperationalJourneyTests(unittest.TestCase):
                 state = availability_state(self.db, self.cid, element, day.isoformat(), (day + timedelta(days=1)).isoformat())
                 self.assertEqual(cells.values.get((element, day.isoformat())), state['available'], (element, day, state))
 
+    def test_payments_never_exceed_locked_outstanding_including_corrections(self):
+        from online.webv1_booking_finance import booking_financials
+        enquiry=self.enquiry()
+        rid=self.scalar('SELECT id FROM reservations WHERE enquiry_id=:id',(enquiry,))
+        url=f'/operations/reservations/{rid}'
+        rejected=self.clients[0].post(url+'/confirm-payment',data=dict(self.payment_payload(),amount='200.01'),follow_redirects=False)
+        self.assertEqual(rejected.status_code,303)
+        self.assertIn('convert_error',rejected.headers['location'])
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_payments'),0)
+        self.clients[0].post('/setup/payment-rules',data={'csrf':self.csrf(),'deposit_type':'percent',
+            'deposit_value':'25','full_payment_threshold':'150','balance_due_days':'30'},follow_redirects=False)
+        confirmed=self.clients[0].post(url+'/confirm-payment',data=dict(self.payment_payload(),amount='50'),follow_redirects=False)
+        self.assertEqual(confirmed.status_code,303)
+        bid=self.scalar('SELECT booking_id FROM reservations WHERE id=:id',(rid,))
+        pid=self.scalar('SELECT id FROM booking_payments WHERE booking_id=:id',(bid,))
+        page=self.clients[0].get(url)
+        self.assertIn('max="150.00"',page.text)
+        for path in (url+'/payments',f'/operations/bookings/{bid}/payments'):
+            rejected=self.clients[0].post(path,data=dict(self.payment_payload(),amount='150.01'),follow_redirects=False)
+            self.assertEqual(rejected.status_code,400,rejected.text)
+            self.assertIn('outstanding balance',rejected.text)
+        self.assertEqual(booking_financials(self.db,self.cid,bid)['paid'],50)
+        # Shared command rejects an oversized payment even without an HTTP form.
+        from online.webv1_operational_reservations import insert_financial
+        with self.assertRaisesRegex(ValueError,'outstanding balance'):
+            with self.db.reservation_write_transaction(self.cid) as c:
+                insert_financial(c,'booking_payments',self.cid,bid,151,'2038-05-01','Cash','','',self.contexts[0]['user_id'],iso_now())
+        # Two individually valid submissions cannot overpay their shared balance.
+        responses=self.race([lambda index=index:self.clients[index].post(url+'/payments',
+            data=dict(self.payment_payload(),csrf=self.csrf(index),amount='100'),follow_redirects=False) for index in range(2)])
+        self.assertEqual(sorted(r.status_code for r in responses),[303,400])
+        self.assertEqual(booking_financials(self.db,self.cid,bid),{'total':200,'paid':150,'outstanding':50})
+        self.assertEqual(self.clients[0].post(url+'/payments',data=dict(self.payment_payload(),amount='50'),follow_redirects=False).status_code,303)
+        for extra in ('0.01','50'):
+            self.assertEqual(self.clients[0].post(url+'/payments',data=dict(self.payment_payload(),amount=extra),follow_redirects=False).status_code,400)
+        self.assertEqual(booking_financials(self.db,self.cid,bid),{'total':200,'paid':200,'outstanding':0})
+        correction={'csrf':self.csrf(),'reason':'Correct receipt','acknowledge':'yes','replacement_amount':'50.01',
+                    'payment_date':'2038-05-01','payment_method_id':str(self.cash)}
+        path=url+f'/payments/{pid}/correct'
+        self.assertIn('max="50.00"',self.clients[0].get(path).text)
+        self.assertEqual(self.clients[0].post(path,data=correction).status_code,400)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_payment_voids'),0)
+        self.assertEqual(self.clients[0].post(path,data=dict(correction,replacement_amount='50'),follow_redirects=False).status_code,303)
+        self.assertEqual(booking_financials(self.db,self.cid,bid),{'total':200,'paid':200,'outstanding':0})
+        page=self.clients[0].get(url)
+        self.assertIn('<button disabled>Record Payment</button>',page.text)
+
+
     def test_cancellation_choices_derive_full_and_zero_and_preserve_partial_errors(self):
         for decision, entered, expected in (('full_refund','0',200),('partial_refund','75',75),('no_refund','200',0)):
             bid = self.book(self.enquiry())
@@ -1450,13 +1498,18 @@ class OperationalJourneyTests(unittest.TestCase):
                                      (self.cid, 'BOOKING_PAYMENT_RECORDED')), 0)
         self.assertEqual(self.scalar('SELECT state FROM reservations WHERE company_id=:tenant AND enquiry_id=:enquiry',
                                      (self.cid, enquiry_id)), 'ENQUIRY_HELD')
-        booking_id = self.book(enquiry_id)
+        self.clients[0].post('/setup/payment-rules',data={'csrf':self.csrf(),'deposit_type':'percent',
+            'deposit_value':'25','full_payment_threshold':'150','balance_due_days':'30'},follow_redirects=False)
+        confirmed=self.clients[0].post(f'/operations/enquiries/{enquiry_id}/confirm-payment',
+            data=dict(self.payment_payload(),amount='100'),follow_redirects=False)
+        self.assertEqual(confirmed.status_code,303)
+        booking_id=self.scalar('SELECT booking_id FROM reservations WHERE enquiry_id=:id',(enquiry_id,))
         with fail_action('BOOKING_PAYMENT_RECORDED'):
             response = self.clients[0].post(f'/operations/bookings/{booking_id}/payments',
                 data=dict(self.payment_payload(), amount='1'), follow_redirects=False)
             self.assertEqual(response.status_code, 500, response.headers.get('location', response.text))
         self.assertEqual(self.scalar('SELECT SUM(amount) FROM booking_payments WHERE company_id=:tenant AND booking_id=:booking',
-                                     (self.cid, booking_id)), 200)
+                                     (self.cid, booking_id)), 100)
         beid = int(self.scalar('SELECT id FROM booking_elements WHERE company_id=:tenant AND booking_id=:booking',
                               (self.cid, booking_id)))
         quote = amendment_quote(self.db, self.cid, booking_id, beid, '2038-06-01', '2038-06-04')

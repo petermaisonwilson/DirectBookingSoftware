@@ -185,9 +185,17 @@ def main():
             bid = fixture.book(fixture.enquiry())
             finance_rid = fixture.scalar('SELECT id FROM reservations WHERE booking_id=:booking',(bid,))
             page.goto(base+f'/operations/reservations/{finance_rid}')
+            payment_amount=page.locator('form[action$="/payments"] input[name="amount"]')
+            assert payment_amount.is_disabled()
+            assert payment_amount.get_attribute('max') == '0.00'
+            assert page.get_by_role('button',name='Record Payment',exact=True).is_disabled()
             page.get_by_role('link',name='Void / Correct',exact=True).first.click()
             page.locator('[name="reason"]').fill('Browser payment typo')
-            page.locator('[name="replacement_amount"]').fill('150')
+            replacement=page.locator('[name="replacement_amount"]')
+            assert replacement.get_attribute('max') == '200.00'
+            replacement.fill('200.01')
+            assert not replacement.evaluate('(input)=>input.checkValidity()')
+            replacement.fill('150')
             page.locator('[name="payment_method_id"]').select_option(str(fixture.cash))
             page.locator('[name="reference"]').fill('Correct receipt')
             authorise_inline(page)
@@ -195,6 +203,12 @@ def main():
             page.wait_for_url(re.compile(rf'/operations/reservations/{finance_rid}\?'))
             assert 'Voided: Browser payment typo' in page.locator('main').inner_text()
             assert 'Outstanding: €50.00' in page.locator('main').inner_text()
+            payment_amount=page.locator('form[action$="/payments"] input[name="amount"]')
+            assert payment_amount.get_attribute('max') == '50.00'
+            payment_amount.fill('50.01')
+            assert not payment_amount.evaluate('(input)=>input.checkValidity()')
+            payment_amount.fill('50')
+            assert payment_amount.evaluate('(input)=>input.checkValidity()')
             for index,decision in enumerate(('full_refund','partial_refund','no_refund')):
                 if index:
                     bid = fixture.book(fixture.enquiry())
@@ -222,6 +236,9 @@ def main():
                 assert 'Cancelled — permanent' in page.locator('main').inner_text()
                 expected=(150,50,0)[index]
                 assert fixture.scalar('SELECT refund_amount FROM booking_cancellations WHERE booking_id=:booking',(bid,)) == expected
+                if index==0:
+                    authorise_inline(page)  # Completed-refund settlement uses the same inline label.
+                    page.locator('[name="acknowledge"]').uncheck()
             assert not errors, errors
             print('Chrome calendar reservation edit, add, occupied dates and range-gap safeguards passed.')
             browser.close()
