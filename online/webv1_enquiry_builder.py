@@ -156,6 +156,22 @@ def _calculate(database, company_id: int, values: dict[str, str]):
         if season is None or rate is None: return None, {'arrival_date','departure_date'}, f'Pricing Setup is incomplete for {day.isoformat()}.'
         nightly_rates.append(rate); season_names.append(str(season['name']))
     element_amount=_price_element(element['pricing_method'],nightly_rates,people_total); unique_seasons=', '.join(dict.fromkeys(season_names)); lines=[{'item':str(element['name']),'rule':f'{element["pricing_method"]}; season(s): {unique_seasons}','amount':element_amount}]; total=element_amount
+    # Persist the rate portions used by the existing calculation, without
+    # changing its total or repeating the base charge in the line sum.
+    if element['pricing_method'] in {'Per night','Per day','Per person per night'}:
+        parts = []
+        for offset, (season_name, rate) in enumerate(zip(season_names,nightly_rates)):
+            day = (start+timedelta(days=offset)).isoformat()
+            if parts and parts[-1]['season']==season_name and parts[-1]['rate']==rate:
+                parts[-1]['units'] += 1
+                parts[-1]['last_charge_date'] = day
+            else:
+                parts.append({'season':season_name,'rate':rate,'units':1,'first_charge_date':day,'last_charge_date':day})
+        for part in parts:
+            part['people_factor'] = people_total if element['pricing_method']=='Per person per night' else 1
+            part['amount'] = round(_price_element(element['pricing_method'],[part['rate']]*part['units'],people_total),2)
+        lines[0]['rate_parts'] = parts
+
     for person in people:
         qty=people_counts[int(person['id'])]; price=one(database,'SELECT rate FROM setup_person_prices WHERE company_id=:q117_0 AND year=:q117_1 AND element_id=:q117_2 AND person_type_id=:q117_3',(company_id,year,element_id,person['id']))
         if price is None: return None,{f'person_{int(person["id"])}'},'Person pricing Setup is incomplete for this Element and year.'

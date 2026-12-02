@@ -168,6 +168,47 @@ def main():
             summary=page.locator('main').inner_text()
             assert re.search(r'End date changed from \d{2}/\d{2}/2038 to 16/06/2038',summary)
             assert 'Departure: 16/06/2038' in summary
+            # Real form submission: correct a receipt, then exercise all refund choices.
+            bid = fixture.book(fixture.enquiry())
+            finance_rid = fixture.scalar('SELECT id FROM reservations WHERE booking_id=:booking',(bid,))
+            page.goto(base+f'/operations/reservations/{finance_rid}')
+            page.get_by_role('link',name='Void / Correct',exact=True).first.click()
+            page.locator('[name="reason"]').fill('Browser payment typo')
+            page.locator('[name="replacement_amount"]').fill('150')
+            page.locator('[name="payment_method_id"]').select_option(str(fixture.cash))
+            page.locator('[name="reference"]').fill('Correct receipt')
+            page.locator('[name="acknowledge"]').check()
+            page.get_by_role('button',name='Save Payment Correction',exact=True).click()
+            page.wait_for_url(re.compile(rf'/operations/reservations/{finance_rid}\?'))
+            assert 'Voided: Browser payment typo' in page.locator('main').inner_text()
+            assert 'Outstanding: €50.00' in page.locator('main').inner_text()
+            for index,decision in enumerate(('full_refund','partial_refund','no_refund')):
+                if index:
+                    bid = fixture.book(fixture.enquiry())
+                    finance_rid = fixture.scalar('SELECT id FROM reservations WHERE booking_id=:booking',(bid,))
+                page.goto(base+f'/operations/reservations/{finance_rid}/cancel')
+                choice=page.locator('[name="refund_decision"]')
+                amount=page.locator('[name="refund_amount"]')
+                choice.select_option('full_refund')
+                assert amount.input_value() == ('150.00' if index==0 else '200.00')
+                assert amount.get_attribute('readonly') is not None
+                choice.select_option('partial_refund')
+                assert amount.input_value() == ''
+                assert amount.get_attribute('readonly') is None
+                amount.fill('50')
+                assert amount.evaluate('(input)=>input.checkValidity()')
+                choice.select_option('no_refund')
+                assert amount.input_value() == '0.00'
+                choice.select_option(decision)
+                if decision=='partial_refund':amount.fill('50')
+                page.locator('[name="reason"]').fill('Browser cancellation')
+                page.locator('[name="financial_note"]').fill('Approved customer choice')
+                page.locator('[name="acknowledge"]').check()
+                page.get_by_role('button',name='Confirm Permanent Cancellation',exact=True).click()
+                page.wait_for_url(re.compile(rf'/operations/reservations/{finance_rid}\?'))
+                assert 'Cancelled — permanent' in page.locator('main').inner_text()
+                expected=(150,50,0)[index]
+                assert fixture.scalar('SELECT refund_amount FROM booking_cancellations WHERE booking_id=:booking',(bid,)) == expected
             assert not errors, errors
             print('Chrome calendar reservation edit, add, occupied dates and range-gap safeguards passed.')
             browser.close()

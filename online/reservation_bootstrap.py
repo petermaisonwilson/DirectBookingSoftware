@@ -21,6 +21,8 @@ def initialise_reservation_storage(database):
             raise RuntimeError('Run the DBS Alembic migrations before starting PostgreSQL: operational reservation identities are missing')
         if 'ck_booking_payments_amount_finite' not in {check['name'] for check in inspect(database.engine).get_check_constraints('booking_payments')}:
             raise RuntimeError('Run the DBS Alembic migrations before starting PostgreSQL: monetary integrity migration is missing')
+        if 'booking_payment_voids' not in set(inspect(database.engine).get_table_names()):
+            raise RuntimeError('Run the DBS Alembic migrations before starting PostgreSQL: payment corrections migration is missing')
         _adopt_operational_identities(database)
         return
     engine = create_engine(database.config.database_url)
@@ -52,6 +54,8 @@ def initialise_reservation_storage(database):
                     import_module('migrations.versions.0013_operational_identity').upgrade()
                 if 'ck_booking_payments_amount_finite' not in {check['name'] for check in inspect(connection).get_check_constraints('booking_payments')}:
                     import_module('migrations.versions.0014_finite_reservation_money').upgrade()
+                if 'booking_payment_voids' not in set(inspect(connection).get_table_names()):
+                    import_module('migrations.versions.0015_payment_corrections').upgrade()
     finally:
         engine.dispose()
     _adopt_operational_identities(database)

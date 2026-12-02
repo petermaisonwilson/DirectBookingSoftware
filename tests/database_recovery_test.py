@@ -70,11 +70,54 @@ class RecoveryTests(OperationalJourneyTests):
         command.upgrade(config, 'head')
         print('Empty initialisation and repeated upgrade verified:', self.db.dialect_name)
 
+    def test_payment_correction_upgrade_failure_rolls_back_and_retries(self):
+        from alembic import op
+        # A fresh isolated store, not the current fixture or any client data.
+        path = Path(self.temp.name) / 'correction-upgrade.sqlite'
+        if self.db.dialect_name == 'postgresql':
+            empty = create_app(path,seed_demo=False)
+            target = empty.state.database.config.database_url
+        else:
+            target = 'sqlite:///' + str(path)
+        config = Config('alembic.ini')
+        config.set_main_option('sqlalchemy.url',target.replace('%','%%'))
+        if self.db.dialect_name == 'postgresql':
+            command.downgrade(config,'0014_finite_reservation_money')
+        else:
+            command.upgrade(config,'0014_finite_reservation_money')
+        engine = create_engine(target)
+        original = op.create_table
+        def fail(name,*args,**kwargs):
+            result = original(name,*args,**kwargs)
+            if name == 'booking_payment_voids':
+                raise RuntimeError('Injected failure after payment-correction DDL')
+            return result
+        try:
+            with patch.object(op,'create_table',side_effect=fail):
+                with self.assertRaisesRegex(RuntimeError,'Injected failure'):
+                    command.upgrade(config,'head')
+            self.assertNotIn('booking_payment_voids',inspect(engine).get_table_names())
+            self.assertNotIn('uq_payment_correction_owner',{i['name'] for i in inspect(engine).get_indexes('booking_payments')})
+            with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0014_finite_reservation_money')
+            command.upgrade(config,'head')
+            command.upgrade(config,'head')
+            self.assertIn('booking_payment_voids',inspect(engine).get_table_names())
+        finally:
+            engine.dispose()
+
     def test_native_backup_restore_and_failed_restore_recovery(self):
         # Generate representative records through the existing HTTP acceptance
         # journey: customer, enquiry, payment, amendment, cancellation, refund,
         # shared history and two-tenant access checks. No historical import.
         self.test_full_http_journey_with_competing_writers()
+        rid = self.scalar('SELECT id FROM reservations WHERE company_id=:tenant',(self.cid,))
+        pid = self.scalar('SELECT id FROM booking_payments WHERE company_id=:tenant',(self.cid,))
+        correction = self.clients[0].post(f'/operations/reservations/{rid}/payments/{pid}/correct',data={
+            'csrf':self.csrf(),'reason':'Backup drill receipt correction','acknowledge':'yes',
+            'replacement_amount':'200','payment_method_id':str(self.cash),'payment_date':'2038-05-01'},follow_redirects=False)
+        self.assertEqual(correction.status_code,303,correction.text)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_payment_voids WHERE company_id=:tenant',(self.cid,)),1)
         before = self.snapshot()
         if self.db.dialect_name == 'postgresql':
             with self.db.connect() as c:

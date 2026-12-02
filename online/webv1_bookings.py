@@ -260,6 +260,53 @@ def _history(database, cid: int, booking_id: int):
         "WHERE r.company_id=:tenant AND r.booking_id=:booking ORDER BY h.created_at DESC,h.id DESC", (cid, booking_id))
 
 
+def _cancellation_page(database, context, cid, b, f, values=None, message=''):
+    booking_id = int(b['id'])
+    paid = round(float(f['paid']), 2)
+    values = values or {}
+    error = f'<div class="error" role="alert">{esc(message)}</div>' if message else ''
+    body=f'''<h1>Permanent Booking Cancellation — {esc(b['reference'])}</h1>{error}
+    <div class="card"><p><strong>Customer:</strong> {esc(str(b['first_name'] or '')+' '+str(b['last_name'] or ''))}<br>
+    <strong>Stay:</strong> {_fmt_day(b['arrival_date'])} to {_fmt_day(b['departure_date'])}<br>
+    <strong>Booking total:</strong> {_money(b['total_amount'])}<br>
+    <strong>Payments received:</strong> {_money(paid)}<br>
+    <strong>Outstanding:</strong> {_money(f['outstanding'])}</p>
+    <p><strong>WARNING: Cancellation is permanent and cannot be reversed. All Elements will be released.</strong></p>
+    <form method="post" action="{booking_path(database,cid,booking_id)}/cancel">
+    <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
+    <label>Cancellation reason (required)</label><textarea name="reason" required>{esc(values.get("reason", ""))}</textarea>
+    <label>Decision for payments already received</label>
+    <select name="refund_decision" required>
+    <option value="">Choose...</option><option value="full_refund">Full refund</option>
+    <option value="partial_refund">Partial refund / cancellation fee</option>
+    <option value="no_refund">No refund — retain payments</option></select>
+    <label>Refund to be processed later (€)</label><input name="refund_amount" type="number" min="0" max="{paid:.2f}" step="0.01" required value="{esc(values.get("refund_amount", "0.00"))}"><small id="refund-guidance">Choose a refund decision.</small>
+    <label>Financial explanation</label><textarea name="financial_note" required>{esc(values.get("financial_note", ""))}</textarea>
+    <label style="display:inline-flex;align-items:center;justify-content:flex-start;gap:8px;width:auto;max-width:100%;cursor:pointer"><input type="checkbox" name="acknowledge" value="yes" required style="width:22px;height:22px;min-width:22px;flex:0 0 22px;margin:0;cursor:pointer"> <span>I authorise cancellation and release of all Elements</span></label>
+    <p><button>Confirm Permanent Cancellation</button> <a href="{booking_path(database,cid,booking_id)}">Go back</a></p>
+    </form></div>'''
+    for decision in ('full_refund', 'partial_refund', 'no_refund'):
+        if values.get('refund_decision') == decision:
+            body = body.replace(f'value="{decision}"', f'value="{decision}" selected', 1)
+    body += f'''<script>(()=>{{
+        const choice=document.querySelector('[name="refund_decision"]'),amount=document.querySelector('[name="refund_amount"]'),hint=document.getElementById('refund-guidance'),paid={paid:.2f};
+        function sync(){{
+            amount.setCustomValidity('');amount.readOnly=choice.value!=='partial_refund';
+            amount.min='0';amount.max=paid.toFixed(2);
+            if(choice.value==='full_refund'){{amount.value=paid.toFixed(2);hint.textContent='All payments received will be approved for refund.';}}
+            else if(choice.value==='no_refund'){{amount.value='0.00';hint.textContent='All payments received will be retained.';}}
+            else if(choice.value==='partial_refund'){{
+                amount.min='0.01';amount.max=Math.max(0,paid-0.01).toFixed(2);
+                hint.textContent=paid>0.01?'Enter the amount to refund, greater than zero and less than all payments received.':'A partial refund requires payments greater than 0.01. Choose Full refund or No refund.';
+                if(!(Number(amount.value)>0&&Number(amount.value)<paid))amount.setCustomValidity(hint.textContent);
+            }} else hint.textContent='Choose a refund decision.';
+        }}
+        choice.addEventListener('change',()=>{{if(choice.value==='partial_refund')amount.value='';sync();}});
+        amount.addEventListener('input',sync);sync();
+    }})();</script>'''
+    return layout('Cancel Booking',body,context)
+
+
 def register_booking_routes(app) -> None:
     database = app.state.database
 
@@ -304,7 +351,9 @@ def register_booking_routes(app) -> None:
                     amount=float(line.get("amount",0) or 0)
                     addons.append(esc(item) + (f' ({_money(amount)})' if abs(amount) >= 0.005 else ''))
             lead=str(e['lead_name'] or '').strip() or customer
-            element_cards.append(f'<div class="frozen-element"><h3>{esc(e["element_name"])}</h3><p><strong>Stay:</strong> {_fmt_day(e["arrival_date"])} to {_fmt_day(visible_end_date(e["departure_date"],e["pricing_method"]))}<br><strong>Lead Passenger:</strong> {esc(lead)}<br><strong>People:</strong> {", ".join(people_bits) or "—"}<br><strong>Add-ons:</strong> {", ".join(addons) or "—"}<br><strong>Element total:</strong> {_money(e["provisional_total"])}</p></div>')
+            from .webv1_price_breakdown import price_breakdown
+            breakdown=price_breakdown(snap,e['provisional_total'],manual=snap.get('manual_discount',0),reason=snap.get('manual_discount_reason',''))
+            element_cards.append(f'<div class="frozen-element"><h3>{esc(e["element_name"])}</h3><p><strong>Stay:</strong> {_fmt_day(e["arrival_date"])} to {_fmt_day(visible_end_date(e["departure_date"],e["pricing_method"]))}<br><strong>Lead Passenger:</strong> {esc(lead)}<br><strong>People:</strong> {", ".join(people_bits) or "—"}<br><strong>Add-ons:</strong> {", ".join(addons) or "—"}<br><strong>Element total:</strong> {_money(e["provisional_total"])}</p>{breakdown}</div>')
         element_summary=''.join(element_cards)
         method_block=f'<div><label>Payment Method</label><select name="payment_method_id" required>{options}</select></div>' if methods else '<div class="error">No active Payment Methods. Add one in Setup before taking payment.</div>'
         body=f'''<h1>Confirm Booking</h1><p><a href="{enquiry_path(database,cid,enquiry_id)}">Back to Enquiry</a></p><div class="card"><h2>{esc(customer)}</h2><p><strong>Stay:</strong> {_fmt_day(enquiry['arrival_date'])} to {_fmt_day(enquiry['departure_date'])}<br><strong>Party:</strong> {party}<br><strong>Booking total:</strong> {_money(total)}<br><strong>Payment Required Now:</strong> {_money(required)}<br><strong>Reason:</strong> {esc(reason)}<br><strong>Payment status:</strong> {pending}</p></div><div class="card"><h2>Booking Elements</h2>{element_summary}</div><div class="card"><h2>Take Payment</h2><p>Minimum required now: <strong>{_money(required)}</strong>. You may take any amount from this minimum up to the full booking total.</p><form method="post" action="{enquiry_path(database,cid,enquiry_id)}/confirm-payment"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><div class="grid"><div><label>Amount</label><input name="amount" type="number" step="0.01" min="{required:.2f}" max="{total:.2f}" value="{required:.2f}" required></div><div><label>Payment Date</label><input type="date" name="payment_date" value="{_local_today().isoformat()}" required></div>{method_block}<div><label>Reference</label><input name="reference"></div></div><label>Notes</label><input name="notes"><p><button {'disabled' if not methods else ''}>CONFIRM BOOKING</button></p></form></div><div class="card"><h2>Exception: confirm without payment</h2><p>A reason is compulsory and is written to the audit trail.</p><form method="post" action="{enquiry_path(database,cid,enquiry_id)}/confirm-without-payment"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><label>Reason</label><input name="reason" required><p><button class="warning">CONFIRM WITHOUT PAYMENT</button></p></form></div>'''
@@ -358,7 +407,7 @@ def register_booking_routes(app) -> None:
         for element in elements:
             element_people = [p for p in people if int(p["booking_element_id"]) == int(element["id"])]
             element_addons = [a for a in addons if int(a["booking_element_id"]) == int(element["id"])]
-            person_text = ', '.join(f'{esc(p["name"])} × {int(p["quantity"])} ({_money(p["total_amount"])})' for p in element_people) or '—'
+            person_text = ', '.join(f'{esc(p["name"])} × {int(p["quantity"])}' + (f' ({_money(p["total_amount"])})' if abs(float(p["total_amount"] or 0)) >= 0.005 else '') for p in element_people) or '—'
             addon_text = ', '.join(f'{esc(a["name"])} × {int(a["quantity"])}' + (f' ({_money(a["total_amount"])})' if abs(float(a["total_amount"] or 0)) >= 0.005 else '') for a in element_addons) or '—'
             try:
                 frozen_snapshot = json.loads(element["pricing_snapshot_json"] or '{}')
@@ -381,6 +430,22 @@ def register_booking_routes(app) -> None:
                 if manual > 0:
                     staff_adjustment = f'<br><strong>Manual discount:</strong> −{_money(manual)}' + (f' — {esc(str(calc.get("manual_discount_reason") or ""))}' if calc.get('manual_discount_reason') else '')
                 staff_adjustment += f'<br><strong>Current element total:</strong> {_money(current_total)}'
+            from .webv1_price_breakdown import price_breakdown
+            display_snapshot = frozen_snapshot
+            manual = float(frozen_snapshot.get('manual_discount') or 0)
+            manual_reason = str(frozen_snapshot.get('manual_discount_reason') or '')
+            if latest is not None and 'retained_historic_base' in calc:
+                # Historical amendment commands store retained/new components,
+                # not a fresh itemised snapshot. Show exactly those saved parts.
+                display_snapshot = {'lines':[
+                    {'item':'Retained stay charges','rule':'Historical portion retained','amount':calc.get('retained_historic_base',0)},
+                    {'item':'Added Element charges','rule':'Added dates at current pricing','amount':calc.get('added_current_element',0)},
+                    {'item':'Added recurring charges','rule':'People and extras on added dates','amount':calc.get('added_recurring',0)}]}
+                if calc.get('duration_discount'):
+                    display_snapshot['lines'].append({'item':'Duration discount','rule':str((calc.get('duration_rule') or {}).get('name','')), 'amount':-float(calc['duration_discount'])})
+                manual = float(calc.get('manual_discount') or 0)
+                manual_reason = str(calc.get('manual_discount_reason') or '')
+            breakdown = price_breakdown(display_snapshot,current_total,manual=manual,reason=manual_reason)
             element_cards.append(
                 f'<div class="frozen-element"><h3>{esc(element["element_name"])}</h3>'
                 f'<p><strong>Type:</strong> {esc(element["element_type"])}<br>'
@@ -390,10 +455,23 @@ def register_booking_routes(app) -> None:
                 f'<strong>Lead Passenger:</strong> {esc(lead)}<br>'
                 f'<strong>Frozen total:</strong> {_money(frozen_total)}{staff_adjustment}</p>'
                 f'<p><strong>People:</strong> {person_text}</p>'
-                f'<p><strong>Add-ons:</strong> {addon_text}</p></div>'
+                f'<p><strong>Add-ons:</strong> {addon_text}</p>{breakdown}</div>'
             )
         element_html = ''.join(element_cards) or '<p class="muted">No frozen elements.</p>'
-        payment_rows = ''.join(f'<tr><td>{_fmt_day(p["payment_date"])}</td><td>{_money(p["amount"])}</td><td>{esc(p["method"] or "—")}</td><td>{esc(p["reference"] or "—")}</td><td>{esc(p["notes"] or "—")}</td></tr>' for p in payments) or '<tr><td colspan="5" class="muted">No payments recorded.</td></tr>'
+        master = one(database,'SELECT id FROM reservations WHERE company_id=:tenant AND booking_id=:booking',(cid,booking_id))
+        voids = {int(v['payment_id']):v for v in rows(database,'SELECT v.*,u.first_name,u.last_name FROM booking_payment_voids v LEFT JOIN users u ON u.id=v.created_by_user_id WHERE v.company_id=:tenant AND v.booking_id=:booking',(cid,booking_id))}
+        replacement_for = {int(v['replacement_payment_id']):pid for pid,v in voids.items() if v['replacement_payment_id']}
+        payment_parts = []
+        for p in payments:
+            pid = int(p['id']); void = voids.get(pid)
+            if void:
+                state = f"Voided: {esc(void['reason'])}<br>By {esc((str(void['first_name'] or '')+' '+str(void['last_name'] or '')).strip())}, {esc(_fmt_when(void['created_at']))}"
+                if void['replacement_payment_id']: state += f"<br>Replaced by payment #{int(void['replacement_payment_id'])}"
+            else:
+                state = (f"Replacement for payment #{replacement_for[pid]}<br>" if pid in replacement_for else '')
+                state += f'<a href="/operations/reservations/{int(master["id"])}/payments/{pid}/correct">Void / Correct</a>'
+            payment_parts.append(f'<tr><td>{_fmt_day(p["payment_date"])}</td><td>{_money(p["amount"])}</td><td>{esc(p["method"] or "—")}</td><td>{esc(p["reference"] or "—")}</td><td>{esc(p["notes"] or "—")}</td><td>{state}</td></tr>')
+        payment_rows = ''.join(payment_parts) or '<tr><td colspan="6" class="muted">No payments recorded.</td></tr>'
         hist = _history(database, cid, booking_id)
         def history_text(h):
             try: after=json.loads(h['after_json'] or '{}')
@@ -401,6 +479,11 @@ def register_booking_routes(app) -> None:
             action=str(h['action'] or '')
             if action=='BOOKING_PAYMENT_RECORDED':
                 return f"Recorded payment {_money(after.get('amount',0))}" + (f" by {after.get('method')}" if after.get('method') else '')
+            if action=='BOOKING_PAYMENT_VOIDED':
+                replacement = after.get('replacement_payment_id')
+                return (f"Voided payment #{after.get('payment_id')} of {_money(after.get('original_amount'))}; reason: {after.get('reason','')}; "
+                        + (f"replacement #{replacement} {_money(after.get('replacement_amount'))}; " if replacement else 'no replacement; ')
+                        + f"paid {_money(after.get('paid'))}; outstanding {_money(after.get('outstanding'))}")
             if action=='BOOKING_AMENDED':
                 old=after.get('old_booking_total'); new=after.get('new_booking_total')
                 if after.get('operation'):
@@ -464,7 +547,7 @@ def register_booking_routes(app) -> None:
         {'' if cancelled else f'<p><a class="button" href="{booking_path(database,cid,booking_id)}/edit">Edit / Recalculate Elements</a></p>'}
         {'<div class="card"><h2>Accommodation locked</h2><p>This booking is permanently cancelled. Financial records and history remain accessible.</p></div>' if cancelled else ''}
         <div class="card"><h2>Frozen Booking</h2>{element_html}<p class="muted">Each element is shown from its own frozen snapshot. Later Setup price changes do not alter this Booking.</p></div>
-        <div class="card"><h2>Payments</h2><table><thead><tr><th>Date</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th></tr></thead><tbody>{payment_rows}</tbody></table><h3>Record payment</h3><form method="post" action="{booking_path(database,cid,booking_id)}/payments"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><div class="grid"><div><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" value="{balance:.2f}" required></div><div><label>Date</label><input name="payment_date" type="date" value="{_local_today().isoformat()}" required></div><div><label>Method</label><select name="payment_method_id" required>{''.join(f'<option value="{int(m["id"])}">{esc(m["name"])}</option>' for m in rows(database,'SELECT * FROM payment_method_definitions WHERE company_id=:q235_0 AND active=1 ORDER BY display_order,name',(cid,)))}</select></div><div><label>Reference</label><input name="reference"></div></div><label>Notes</label><input name="notes"><p><button>Record Payment</button></p></form></div>
+        <div class="card"><h2>Payments</h2><table><thead><tr><th>Date</th><th>Amount</th><th>Method</th><th>Reference</th><th>Notes</th><th>Correction</th></tr></thead><tbody>{payment_rows}</tbody></table><h3>Record payment</h3><form method="post" action="{booking_path(database,cid,booking_id)}/payments"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><div class="grid"><div><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" value="{balance:.2f}" required></div><div><label>Date</label><input name="payment_date" type="date" value="{_local_today().isoformat()}" required></div><div><label>Method</label><select name="payment_method_id" required>{''.join(f'<option value="{int(m["id"])}">{esc(m["name"])}</option>' for m in rows(database,'SELECT * FROM payment_method_definitions WHERE company_id=:q235_0 AND active=1 ORDER BY display_order,name',(cid,)))}</select></div><div><label>Reference</label><input name="reference"></div></div><label>Notes</label><input name="notes"><p><button>Record Payment</button></p></form></div>
         <div class="card"><h2>Booking History</h2><table><thead><tr><th>When</th><th>Who</th><th>What happened</th></tr></thead><tbody>{history_rows}</tbody></table></div>'''
         return layout(f'Booking {b["reference"]}', body, context)
 
@@ -479,27 +562,7 @@ def register_booking_routes(app) -> None:
             return RedirectResponse(f'{booking_path(database,cid,booking_id)}?message=Already+cancelled',303)
         f=booking_financials(database,cid,booking_id)
         paid=round(float(f['paid']),2)
-        body=f'''<h1>Permanent Booking Cancellation — {esc(b['reference'])}</h1>
-        <div class="card"><p><strong>Customer:</strong> {esc(str(b['first_name'] or '')+' '+str(b['last_name'] or ''))}<br>
-        <strong>Stay:</strong> {_fmt_day(b['arrival_date'])} to {_fmt_day(b['departure_date'])}<br>
-        <strong>Booking total:</strong> {_money(b['total_amount'])}<br>
-        <strong>Payments received:</strong> {_money(paid)}<br>
-        <strong>Outstanding:</strong> {_money(f['outstanding'])}</p>
-        <p><strong>WARNING: Cancellation is permanent and cannot be reversed. All Elements will be released.</strong></p>
-        <form method="post" action="{booking_path(database,cid,booking_id)}/cancel">
-        <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
-        <label>Cancellation reason (required)</label><textarea name="reason" required></textarea>
-        <label>Decision for payments already received</label>
-        <select name="refund_decision" required>
-        <option value="">Choose...</option><option value="full_refund">Full refund</option>
-        <option value="partial_refund">Partial refund / cancellation fee</option>
-        <option value="no_refund">No refund — retain payments</option></select>
-        <label>Refund to be processed later (€)</label><input name="refund_amount" type="number" min="0" max="{paid:.2f}" step="0.01" required value="0.00">
-        <label>Financial explanation</label><textarea name="financial_note" required></textarea>
-        <label style="display:inline-flex;align-items:center;justify-content:flex-start;gap:8px;width:auto;max-width:100%;cursor:pointer"><input type="checkbox" name="acknowledge" value="yes" required style="width:22px;height:22px;min-width:22px;flex:0 0 22px;margin:0;cursor:pointer"> <span>I authorise cancellation and release of all Elements</span></label>
-        <p><button>Confirm Permanent Cancellation</button> <a href="{booking_path(database,cid,booking_id)}">Go back</a></p>
-        </form></div>'''
-        return layout('Cancel Booking',body,context)
+        return _cancellation_page(database,context,cid,b,f)
 
     @app.post('/operations/bookings/{booking_id}/cancel')
     async def cancellation_apply(booking_id: int, request: Request):
@@ -508,20 +571,27 @@ def register_booking_routes(app) -> None:
         reason=str(data.get('reason','')).strip()
         note=str(data.get('financial_note','')).strip()
         decision=str(data.get('refund_decision','')).strip()
+        def cancellation_error(message):
+            b = _booking(database,cid,booking_id)
+            if b is None:
+                return HTMLResponse(layout('Not found','<p>Booking not found.</p>',context),404)
+            return HTMLResponse(_cancellation_page(database,context,cid,b,booking_financials(database,cid,booking_id),data,message),400)
+
         if not reason or not note or data.get('acknowledge')!='yes' or decision not in ('full_refund','partial_refund','no_refund'):
-            return HTMLResponse(layout('Cancellation not authorised','<p>Reason, financial explanation, refund decision and authorisation are all required.</p>',context),400)
+            return cancellation_error('Reason, financial explanation, refund decision and authorisation are all required.')
         try: refund=round(finite_amount(str(data.get('refund_amount','')).replace(',','.'), 'refund amount'),2)
         except (ValueError,TypeError): refund=-1
         try:
-            with database.connect() as c:
-                lock_inventory(c, cid)
+            with database.reservation_write_transaction(cid) as c:
                 b=execute_sql(c, 'SELECT b.*,s.internal_state FROM bookings b LEFT JOIN booking_status_definitions s\n                    ON s.id=b.workflow_status_id AND s.company_id=b.company_id\n                    WHERE b.id=:q231_0 AND b.company_id=:q231_1',(booking_id,cid)).fetchone()
                 if b is None or str(b['status'] or '').lower()=='cancelled' or str(b['internal_state'] or '')=='RELEASED':
                     raise ValueError('Booking is missing or already cancelled.')
-                paid=round(float(execute_sql(c, 'SELECT COALESCE(SUM(amount),0) AS paid FROM booking_payments WHERE company_id=:q238_0 AND booking_id=:q238_1',(cid,booking_id)).fetchone()['paid']),2)
+                paid=booking_financials(database,cid,booking_id,connection=c)['paid']
+                if decision=='full_refund': refund=paid
+                elif decision=='no_refund': refund=0.0
                 if refund<0 or refund>paid: raise ValueError('Refund must be between zero and the total payments received.')
                 if (decision=='full_refund' and refund!=paid) or (decision=='no_refund' and refund!=0) or (decision=='partial_refund' and (refund<=0 or refund>=paid)):
-                    raise ValueError('Refund amount does not match the selected refund decision.')
+                    raise ValueError('For a partial refund, enter an amount greater than zero and less than the payments received. Choose Full refund or No refund for either endpoint.')
                 status=execute_sql(c, "SELECT id FROM booking_status_definitions WHERE company_id=:q232_0 AND internal_state='RELEASED' AND blocks_availability=0 AND active=1 ORDER BY id LIMIT 1",(cid,)).fetchone()
                 if status is None: raise ValueError('No active non-blocking cancellation status configured.')
                 now=iso_now()
@@ -531,7 +601,7 @@ def register_booking_routes(app) -> None:
                 save_booking(c, cid, booking_id)
                 audit(database, context, cid, 'BOOKING_CANCELLED', 'booking', booking_id, after={'reason': reason, 'refund_decision': decision, 'refund_amount': refund, 'retained_amount': round(paid - refund, 2), 'financial_note': note}, connection=c)
         except ValueError as exc:
-            return HTMLResponse(layout('Cancellation not completed',f'<p>{esc(str(exc))}</p><a href="{booking_path(database,cid,booking_id)}/cancel">Return</a>',context),400)
+            return cancellation_error(str(exc))
         return RedirectResponse(f'{booking_path(database,cid,booking_id)}?message=Booking+cancelled+permanently',303)
 
     @app.post('/operations/bookings/{booking_id}/amend-preview', response_class=HTMLResponse)
@@ -619,7 +689,7 @@ def register_booking_routes(app) -> None:
         with database.reservation_write_transaction(cid) as c:
             payment_id = insert_financial(c, 'booking_payments', cid, booking_id, amount, payment_date, str(method['name']), str(data.get('reference','')).strip(), str(data.get('notes','')).strip(), context['user_id'], iso_now())
             total=float(execute_sql(c, 'SELECT total_amount FROM bookings WHERE id=:q236_0 AND company_id=:q236_1',(booking_id,cid)).fetchone()['total_amount'])
-            paid=float(execute_sql(c, 'SELECT COALESCE(SUM(amount),0) AS n FROM booking_payments WHERE booking_id=:q237_0 AND company_id=:q237_1',(booking_id,cid)).fetchone()['n'])
+            paid=booking_financials(database,cid,booking_id,connection=c)['paid']
             sync_payment_status(database,cid,booking_id,connection=c,context=context)
             audit(database, context, cid, 'BOOKING_PAYMENT_RECORDED', 'booking', booking_id, after={'payment_id': payment_id, 'amount': amount, 'payment_date': payment_date, 'method': str(method['name']), 'reference': str(data.get('reference', '')).strip()}, connection=c)
         return RedirectResponse(f'{booking_path(database,cid,booking_id)}?message=Payment+recorded', 303)

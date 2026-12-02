@@ -197,3 +197,5 @@ def register_web_v1(app) -> None:
 
     from .webv1_reservation_routes import register_reservation_routes
     register_reservation_routes(app)
+    from .webv1_payment_corrections import register_payment_correction_routes
+    register_payment_correction_routes(app)

@@ -172,7 +172,8 @@ def reservation_financials(connection, company_id, reservation_id):
     if master is None:
         raise ValueError('Reservation not found')
     paid = finite_amount(execute_sql(connection,
-        'SELECT COALESCE(SUM(amount),0) FROM booking_payments WHERE company_id=:tenant AND reservation_id=:reservation',
+        'SELECT COALESCE(SUM(p.amount),0) FROM booking_payments p WHERE p.company_id=:tenant AND p.reservation_id=:reservation '
+        'AND NOT EXISTS (SELECT 1 FROM booking_payment_voids v WHERE v.company_id=p.company_id AND v.payment_id=p.id)',
         (company_id, reservation_id)).fetchone()[0])
     total = round(finite_amount(master['total_amount'] or 0), 2)
     return {'total': total, 'paid': round(paid, 2), 'outstanding': round(max(0, total-paid), 2)}

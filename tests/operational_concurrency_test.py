@@ -1012,6 +1012,140 @@ class OperationalJourneyTests(unittest.TestCase):
                 state = availability_state(self.db, self.cid, element, day.isoformat(), (day + timedelta(days=1)).isoformat())
                 self.assertEqual(cells.values.get((element, day.isoformat())), state['available'], (element, day, state))
 
+    def test_cancellation_choices_derive_full_and_zero_and_preserve_partial_errors(self):
+        for decision, entered, expected in (('full_refund','0',200),('partial_refund','75',75),('no_refund','200',0)):
+            bid = self.book(self.enquiry())
+            rid = self.scalar('SELECT id FROM reservations WHERE company_id=:tenant AND booking_id=:booking',(self.cid,bid))
+            path = f'/operations/reservations/{rid}/cancel'
+            payload = {'csrf':self.csrf(),'reason':'Correct cancellation choice','financial_note':'Customer instruction',
+                       'refund_decision':decision,'refund_amount':entered,'acknowledge':'yes'}
+            if decision=='partial_refund':
+                for invalid in ('','0','200','201','NaN','-1'):
+                    response = self.clients[0].post(path,data=dict(payload,refund_amount=invalid),follow_redirects=False)
+                    self.assertEqual(response.status_code,400,response.text)
+                    self.assertIn('Correct cancellation choice',response.text)
+                    self.assertIn('Customer instruction',response.text)
+                    self.assertIn('<form',response.text)
+                    self.assertEqual(self.scalar('SELECT state FROM reservations WHERE id=:id',(rid,)),'CONFIRMED')
+            response=self.clients[0].post(path,data=payload,follow_redirects=False)
+            self.assertEqual(response.status_code,303,response.text)
+            self.assertEqual(self.scalar('SELECT refund_amount FROM booking_cancellations WHERE company_id=:tenant AND booking_id=:booking',(self.cid,bid)),expected)
+            self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_refunds WHERE company_id=:tenant AND booking_id=:booking',(self.cid,bid)),0)
+
+    def test_payment_correction_replacement_void_history_and_tenant_boundaries(self):
+        from online.webv1_booking_finance import booking_financials
+        bid=self.book(self.enquiry())
+        rid=self.scalar('SELECT id FROM reservations WHERE company_id=:tenant AND booking_id=:booking',(self.cid,bid))
+        pid=self.scalar('SELECT id FROM booking_payments WHERE company_id=:tenant AND booking_id=:booking',(self.cid,bid))
+        path=f'/operations/reservations/{rid}/payments/{pid}/correct'
+        data={'csrf':self.csrf(),'reason':'Wrong amount typed','acknowledge':'yes','replacement_amount':'150',
+              'payment_date':'2038-05-01','payment_method_id':str(self.cash),'reference':'Correct receipt'}
+        self.assertEqual(self.clients[0].get(path).status_code,200)
+        self.assertEqual(self.clients[0].post(path,data=dict(data,reason='')).status_code,400)
+        self.assertEqual(self.clients[0].post(path,data=dict(data,csrf='bad')).status_code,403)
+        for amount in ('NaN','inf','-1','0'):
+            self.assertEqual(self.clients[0].post(path,data=dict(data,replacement_amount=amount)).status_code,400)
+        with TestClient(self.app) as foreign:
+            self.assertEqual(foreign.post('/login',data={'email':'operator@riverside.test','password':'Operator013!'},follow_redirects=False).status_code,303)
+            ctx=self.db.session_context(foreign.cookies.get(COOKIE_NAME))
+            self.assertEqual(foreign.get(path).status_code,404)
+            self.assertEqual(foreign.post(path,data=dict(data,csrf=ctx['csrf_token'])).status_code,404)
+        with self.db.connect() as c:
+            original=dict(execute_sql(c,'SELECT * FROM booking_payments WHERE id=:id',(pid,)).fetchone())
+        response=self.clients[0].post(path,data=data,follow_redirects=False)
+        self.assertEqual(response.status_code,303,response.text)
+        self.assertEqual(booking_financials(self.db,self.cid,bid),{'total':200,'paid':150,'outstanding':50})
+        self.assertEqual(self.scalar('SELECT state FROM reservations WHERE id=:id',(rid,)),'CONFIRMED')
+        replacement=self.scalar('SELECT replacement_payment_id FROM booking_payment_voids WHERE payment_id=:id',(pid,))
+        with self.db.connect() as c:
+            self.assertEqual(dict(execute_sql(c,'SELECT * FROM booking_payments WHERE id=:id',(pid,)).fetchone()),original)
+        summary=self.clients[0].get(f'/operations/reservations/{rid}')
+        for text in ('Voided: Wrong amount typed','Replacement for payment #','reason: Wrong amount typed','outstanding €50.00'):
+            self.assertIn(text,summary.text)
+        import sqlite3
+        from sqlalchemy.exc import DBAPIError
+        for mutation in ("UPDATE booking_payment_voids SET reason='rewrite' WHERE payment_id=:id",
+                         'DELETE FROM booking_payment_voids WHERE payment_id=:id'):
+            with self.assertRaises((sqlite3.IntegrityError,DBAPIError)):
+                with self.db.connect() as c:
+                    execute_sql(c,mutation,(pid,))
+        self.assertEqual(self.clients[0].post(path,data=data).status_code,409)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM reservation_history WHERE reservation_id=:id AND event_type='BOOKING_PAYMENT_VOIDED'",(rid,)),1)
+        response=self.clients[0].post(f'/operations/reservations/{rid}/payments/{replacement}/correct',
+            data=dict(data,replacement_amount='',reason='Duplicate receipt'),follow_redirects=False)
+        self.assertEqual(response.status_code,303,response.text)
+        self.assertEqual(booking_financials(self.db,self.cid,bid)['paid'],0)
+        self.assertEqual(self.scalar('SELECT state FROM reservations WHERE id=:id',(rid,)),'CONFIRMED')
+        self.assertEqual(self.scalar('SELECT s.system_code FROM bookings b JOIN booking_status_definitions s ON s.id=b.workflow_status_id AND s.company_id=b.company_id WHERE b.id=:id',(bid,)),'PAYMENT_PENDING')
+        # Full refund after corrections uses effective receipts, not the original sum.
+        response=self.clients[0].post(f'/operations/reservations/{rid}/cancel',data={
+            'csrf':self.csrf(),'reason':'No receipt remains','financial_note':'Nothing to return',
+            'acknowledge':'yes','refund_decision':'full_refund','refund_amount':'999'},follow_redirects=False)
+        self.assertEqual(response.status_code,303,response.text)
+        self.assertEqual(self.scalar('SELECT refund_amount FROM booking_cancellations WHERE booking_id=:id',(bid,)),0)
+
+    def test_payment_correction_races_audit_rollback_and_refund_guard(self):
+        from online.webv1_booking_finance import booking_financials
+        bid=self.book(self.enquiry())
+        rid=self.scalar('SELECT id FROM reservations WHERE booking_id=:id',(bid,))
+        pid=self.scalar('SELECT id FROM booking_payments WHERE booking_id=:id',(bid,))
+        path=f'/operations/reservations/{rid}/payments/{pid}/correct'
+        data={'csrf':self.csrf(),'reason':'Correct typo','acknowledge':'yes','replacement_amount':'100',
+              'payment_date':'2038-05-01','payment_method_id':str(self.cash)}
+        real=self.db.write_audit
+        def fail(**kwargs):
+            if kwargs.get('action')=='BOOKING_PAYMENT_VOIDED':raise RuntimeError('Injected history failure')
+            return real(**kwargs)
+        with patch.object(self.db,'write_audit',side_effect=fail):
+            self.assertEqual(self.clients[0].post(path,data=data).status_code,500)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_payment_voids'),0)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_payments WHERE booking_id=:id',(bid,)),1)
+        self.assertEqual(booking_financials(self.db,self.cid,bid)['paid'],200)
+        self.clients[1].cookies.update(self.clients[0].cookies)
+        responses=self.race([lambda client=client:client.post(path,data=data,follow_redirects=False) for client in self.clients])
+        self.assertEqual(sorted(r.status_code for r in responses),[303,409])
+        replacement=self.scalar('SELECT replacement_payment_id FROM booking_payment_voids WHERE payment_id=:id',(pid,))
+        self.assertEqual(booking_financials(self.db,self.cid,bid)['paid'],100)
+        cancel=self.clients[0].post(f'/operations/reservations/{rid}/cancel',data={
+            'csrf':self.csrf(),'reason':'Cancelled','financial_note':'Refund all receipts',
+            'acknowledge':'yes','refund_decision':'full_refund','refund_amount':'0'},follow_redirects=False)
+        self.assertEqual(cancel.status_code,303)
+        path=f'/operations/reservations/{rid}/payments/{replacement}/correct'
+        response=self.clients[0].post(path,data=dict(data,replacement_amount='50'))
+        self.assertEqual(response.status_code,400,response.text)
+        self.assertIn('below an approved or completed refund',response.text)
+        self.assertEqual(booking_financials(self.db,self.cid,bid)['paid'],100)
+        # Equal-value correction remains possible after cancellation without reinstatement.
+        response=self.clients[0].post(path,data=data,follow_redirects=False)
+        self.assertEqual(response.status_code,303,response.text)
+        self.assertEqual(self.scalar('SELECT state FROM reservations WHERE id=:id',(rid,)),'CANCELLED')
+
+    def test_complete_stored_price_breakdown_and_discounts(self):
+        bid=self.book(self.enquiry())
+        rid=self.scalar('SELECT id FROM reservations WHERE booking_id=:id',(bid,))
+        aid=self.scalar('SELECT id FROM reservation_elements WHERE reservation_id=:id',(rid,))
+        summary=self.clients[0].get(f'/operations/reservations/{rid}')
+        self.assertIn('Price breakdown',summary.text)
+        self.assertIn('No duration discount applied',summary.text)
+        self.assertIn('No manual discount applied',summary.text)
+        self.assertNotIn('Adult × 1 (€0.00)',summary.text)
+        with self.db.connect() as c:
+            execute_sql(c,"INSERT INTO setup_duration_discounts(company_id,name,min_nights,discount_type,discount_value,scope_type,element_id,active,created_at) VALUES (:tenant,'Three nights',3,'Percentage',10,'Element',:element,1,:created)",(self.cid,self.element,iso_now()))
+        data=self.editor_payload(rid,aid,departure='2038-06-04')
+        data.update(manual_discount='5',manual_discount_reason='Staff offer')
+        response=self.clients[0].post(f'/operations/reservations/{rid}/edit',data=data,follow_redirects=False)
+        self.assertEqual(response.status_code,303,response.text)
+        self.assertEqual(self.scalar('SELECT total_amount FROM reservations WHERE id=:id',(rid,)),265)
+        summary=self.clients[0].get(f'/operations/reservations/{rid}')
+        for text in ('Duration discount','Three nights','-€30.00','Manual discount','Staff offer','-€5.00','€265.00'):
+            self.assertIn(text,summary.text)
+        self.assertNotIn('do not reconcile',summary.text)
+        # Later Setup changes cannot rewrite the stored components.
+        with self.db.connect() as c:
+            execute_sql(c,'UPDATE setup_element_rates SET rate=999 WHERE company_id=:tenant AND element_id=:element',(self.cid,self.element))
+        self.assertIn('€265.00',self.clients[0].get(f'/operations/reservations/{rid}').text)
+
+
     def test_full_http_journey_with_competing_writers(self):
         for index in range(2):
             self.prepare(index)
