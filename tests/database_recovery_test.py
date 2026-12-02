@@ -220,7 +220,8 @@ class RecoveryTests(OperationalJourneyTests):
 
 
 if __name__ == '__main__':
-    names = ('test_empty_initialisation_and_repeatable_schema_upgrade',
+    names = ('test_payment_correction_upgrade_failure_rolls_back_and_retries',
+             'test_empty_initialisation_and_repeatable_schema_upgrade',
              'test_native_backup_restore_and_failed_restore_recovery',
              'test_connection_failure_is_explicit_and_connection_can_recover',
              'test_packaged_sources_migrate_and_launch')
