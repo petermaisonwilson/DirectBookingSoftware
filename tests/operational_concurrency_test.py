@@ -1102,6 +1102,10 @@ class OperationalJourneyTests(unittest.TestCase):
         response = self.clients[0].post('/company/settings', data={'csrf': self.csrf(),
             'contact_email': 'race@example.test', 'phone': '0612345678', 'currency': 'GBP'}, follow_redirects=False)
         self.assertEqual(response.status_code, 303)
+        response = self.clients[0].post('/setup/payment-rules', data={
+            'csrf': self.csrf(), 'deposit_type': 'percent', 'deposit_value': '25',
+            'full_payment_threshold': '150', 'balance_due_days': '30'}, follow_redirects=False)
+        self.assertEqual(response.status_code, 303, response.text)
         second = self.new_element('Pitch B')
         self.prepare(lead='Customer')
         first_hold = self.hold()
@@ -1114,8 +1118,8 @@ class OperationalJourneyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
         reservation_id = int(re.search(r'/reservations/(\d+)', response.headers['location']).group(1))
         enquiry_id = int(self.scalar('SELECT enquiry_id FROM reservations WHERE company_id=:tenant AND id=:reservation', (self.cid, reservation_id)))
-        response = self.clients[0].post(f'/operations/enquiries/{enquiry_id}/confirm-payment',
-            data=dict(self.payment_payload(), amount='400'), follow_redirects=False)
+        response = self.clients[0].post(f'/operations/reservations/{reservation_id}/confirm-payment',
+            data=dict(self.payment_payload(), amount='100'), follow_redirects=False)
         self.assertEqual(response.status_code, 303, response.text)
         self.assertIn(f'/operations/reservations/{reservation_id}', response.headers['location'])
         bid = int(self.scalar('SELECT booking_id FROM reservations WHERE company_id=:tenant AND id=:reservation', (self.cid, reservation_id)))
@@ -1125,16 +1129,64 @@ class OperationalJourneyTests(unittest.TestCase):
         self.assertEqual([element['lead_name'] for element in elements], ['Customer', 'Jones'])
         self.assertEqual(self.scalar('SELECT COUNT(*) FROM bookings WHERE company_id=:tenant', (self.cid,)), 1)
         self.assertEqual(self.scalar('SELECT currency FROM bookings WHERE company_id=:tenant AND id=:booking', (self.cid, bid)), 'GBP')
-        self.assertEqual(self.scalar('SELECT SUM(amount) FROM booking_payments WHERE company_id=:tenant AND booking_id=:booking', (self.cid, bid)), 400)
-        quote = amendment_quote(self.db, self.cid, bid, int(elements[0]['id']), '2038-06-01', '2038-06-04')
-        response = self.clients[0].post(f'/operations/bookings/{bid}/amend-apply',
-            data={'csrf': self.csrf(), 'quote': json.dumps(quote)}, follow_redirects=False)
-        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.scalar('SELECT SUM(amount) FROM booking_payments WHERE company_id=:tenant AND booking_id=:booking', (self.cid, bid)), 100)
+        from online.webv1_booking_finance import booking_financials
+        self.assertEqual(booking_financials(self.db, self.cid, bid),
+                         {'total': 400, 'paid': 100, 'outstanding': 300})
+        allocation = self.scalar('SELECT id FROM reservation_elements WHERE company_id=:tenant AND reservation_id=:reservation AND element_id=:element',
+                                 (self.cid, reservation_id, self.element))
+        edit_url = f'/operations/reservations/{reservation_id}/edit'
+        payload = self.editor_payload(reservation_id, allocation, departure='2038-06-04')
+        response = self.clients[0].post(edit_url, data=payload, follow_redirects=False)
+        self.assertEqual(response.status_code, 303, response.text)
         self.assertEqual(self.scalar('SELECT total_amount FROM bookings WHERE company_id=:tenant AND id=:booking', (self.cid, bid)), 500)
         self.assertEqual(self.scalar('SELECT departure_date FROM booking_elements WHERE company_id=:tenant AND id=:element',
             (self.cid, int(elements[1]['id']))), '2038-06-03')
-        from online.webv1_booking_finance import booking_financials
-        self.assertEqual(booking_financials(self.db, self.cid, bid)['outstanding'], 100)
+        self.assertEqual(booking_financials(self.db, self.cid, bid),
+                         {'total': 500, 'paid': 100, 'outstanding': 400})
+        self.assertEqual(self.scalar('SELECT state FROM reservations WHERE company_id=:tenant AND id=:id',
+                                    (self.cid, reservation_id)), 'CONFIRMED')
+        response = self.clients[0].post(f'/operations/reservations/{reservation_id}/payments',
+            data=dict(self.payment_payload(), amount='400', reference='Final balance'), follow_redirects=False)
+        self.assertEqual(response.status_code, 303, response.text)
+        self.assertEqual(booking_financials(self.db, self.cid, bid),
+                         {'total': 500, 'paid': 500, 'outstanding': 0})
+        status = self.scalar('SELECT s.system_code FROM bookings b JOIN booking_status_definitions s '
+            'ON s.company_id=b.company_id AND s.id=b.workflow_status_id WHERE b.company_id=:tenant AND b.id=:id', (self.cid, bid))
+        self.assertEqual(status, 'BALANCE_PAID')
+        with self.db.connect() as c:
+            payments = [dict(r) for r in execute_sql(c,
+                'SELECT * FROM booking_payments WHERE company_id=:tenant AND booking_id=:id ORDER BY id', (self.cid, bid)).fetchall()]
+        self.assertEqual(len(payments), 2)
+        for element_id in (self.element, second):
+            self.assertFalse(availability_state(self.db, self.cid, element_id, '2038-06-01', '2038-06-03')['available'])
+        response = self.clients[0].post(f'/operations/reservations/{reservation_id}/cancel', data={
+            'csrf': self.csrf(), 'reason': 'Multi-Element journey cancellation', 'refund_decision': 'no_refund',
+            'refund_amount': '0', 'financial_note': 'No refund agreed in this test', 'acknowledge': 'yes'}, follow_redirects=False)
+        self.assertEqual(response.status_code, 303, response.text)
+        self.assertEqual(self.scalar('SELECT state FROM reservations WHERE company_id=:tenant AND id=:id',
+                                    (self.cid, reservation_id)), 'CANCELLED')
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM reservations WHERE company_id=:tenant', (self.cid,)), 1)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM reservation_elements WHERE company_id=:tenant AND reservation_id=:id',
+                                    (self.cid, reservation_id)), 2)
+        with self.db.connect() as c:
+            self.assertEqual([dict(r) for r in execute_sql(c,
+                'SELECT * FROM booking_payments WHERE company_id=:tenant AND booking_id=:id ORDER BY id', (self.cid, bid)).fetchall()], payments)
+        self.assertEqual(booking_financials(self.db, self.cid, bid),
+                         {'total': 500, 'paid': 500, 'outstanding': 0})
+        for element_id in (self.element, second):
+            self.assertTrue(availability_state(self.db, self.cid, element_id, '2038-06-01', '2038-06-04')['available'])
+        summary = self.clients[0].get(f'/operations/reservations/{reservation_id}')
+        self.assertEqual(summary.status_code, 200)
+        for text in ('Customer', 'Jones', 'Cancelled', 'Multi-Element journey cancellation'):
+            self.assertIn(text, summary.text)
+        for event, expected in (('ENQUIRY_CREATED', 1), ('BOOKING_CREATED', 1),
+                                ('BOOKING_PAYMENT_RECORDED', 2), ('BOOKING_AMENDED', 1), ('BOOKING_CANCELLED', 1)):
+            self.assertEqual(self.scalar('SELECT COUNT(*) FROM reservation_history '
+                'WHERE company_id=:tenant AND reservation_id=:id AND event_type=:event',
+                (self.cid, reservation_id, event)), expected, event)
+        self.assertEqual(self.clients[0].get(edit_url).status_code, 409)
+        self.assertEqual(self.clients[0].post(edit_url, data=payload).status_code, 409)
 
     def test_competing_amendments_reject_a_superseded_preview(self):
         bid = self.book(self.enquiry())
