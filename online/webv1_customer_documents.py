@@ -208,7 +208,7 @@ h1{{font-size:1.75rem;margin:.5rem 0}}h2{{font-size:1.1rem;border-bottom:1px sol
 dl{{display:grid;grid-template-columns: minmax(9rem, 1fr) 2fr;gap:.3rem 1rem;margin:0}}
 dt{{font-weight:bold}}dd{{margin:0;overflow-wrap:anywhere}}section{{margin:1rem 0;break-inside:avoid}}
 nav{{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;margin-bottom:1.5rem}}
-button{{padding:.5rem .9rem;font:inherit;cursor:pointer}}footer{{border-top:1px solid #bacbd4;margin-top:1.5rem;padding-top:.75rem}}
+button{{padding:.5rem .9rem;font:inherit;cursor:pointer}}.email-customer{{display:inline-block;background:#225d8f;color:white;padding:.5rem .9rem;border-radius:6px;text-decoration:none}}footer{{border-top:1px solid #bacbd4;margin-top:1.5rem;padding-top:.75rem}}
 @media print{{nav{{display:none}}body{{margin:0;padding:0;max-width:none;color:black;font-size:11pt}}}}
 </style></head><body><nav><a href="/operations/reservations/{int(rid)}">Return to reservation</a>
 <button type="button" onclick="window.print()">Print / save as PDF</button>

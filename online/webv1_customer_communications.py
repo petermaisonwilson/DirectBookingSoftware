@@ -91,7 +91,7 @@ def delivery_config(cid):
 
 
 def email_html(details):
-    text=esc(details['message']).replace('\r\n','\n').replace('\r','\n').replace('\n','<br>\n')
+    text=esc(details['message']).replace('\r\n','\n').replace('\r','\n').replace('\n','<br>')
     return f'<html><body><div style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap">{text}</div></body></html>'
 
 
@@ -175,8 +175,8 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
                'COMMUNICATION_APPROVED':'Approved - outcome unknown; check before resending',
                'COMMUNICATION_RESULT':result.get('outcome','Unknown')}.get(last['event_type'],'Unknown')
         trail=''.join(f'<li>{esc(_local(e["created_at"]))} | {esc(e["actor"])} | {esc(e["event_type"].replace("COMMUNICATION_","").title())} {esc((e["after"] or {}).get("result",""))}</li>' for e in events)
-        hist.append(f'<section class="card"><h3>{esc(details["subject"])} — {esc(state)}</h3>'
-            f'<p>Reference: {esc(ref)}<br>To: {esc(details["recipient"])}<br>Type: {esc(details["type"])}</p>'
+        hist.append(f'<section class="card"><h3><span data-exact-message>{esc(details["subject"])}</span> — {esc(state)}</h3>'
+            f'<p>Reference: {esc(ref)}<br>To: <span data-exact-message>{esc(details["recipient"])}</span><br>Type: {esc(details["type"])}</p>'
             f'<details><summary>Exact message and event history</summary><pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>'
             f'<p>Attachments: none</p><ul>{trail}</ul></details>'
             f'<p><a href="{base}?resend={quote(ref)}">Copy for new authorised send</a></p></section>')
@@ -272,7 +272,7 @@ def register_customer_communication_routes(app):
         details=await run_in_threadpool(_prepare,database,context,cid,reservation_id,data)
         base=_url(reservation_id)
         return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">
-        <p><strong>To:</strong> {esc(details['recipient'])}<br><strong>Subject:</strong> {esc(details['subject'])}</p>
+        <p><strong>To:</strong> <span data-exact-message>{esc(details['recipient'])}</span><br><strong>Subject:</strong> <span data-exact-message>{esc(details['subject'])}</span></p>
         <pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap;overflow-wrap:anywhere">{esc(details['message'])}</pre><p>Attachments: none</p>
         <form method="post" action="{base}/decision"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
         <input type="hidden" name="reference" value="{esc(details['reference'])}">

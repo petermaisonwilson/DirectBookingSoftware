@@ -273,7 +273,10 @@ def main() -> None:
         receipt_link=f'{communications_url}?kind=payment&amp;payment_id={receipt_id}'
         assert receipt_link in updated_receipt.text and 'Email to customer' in updated_receipt.text
         receipt_email=client.get(communications_url,params={'kind':'payment','payment_id':receipt_id})
-        assert receipt_email.status_code==200 and 'DEP-1' in receipt_email.text
+        assert receipt_email.status_code==200 and 'DEP-1' in receipt_email.text and 'EUR 150.00' in receipt_email.text
+        with db.connect() as c:
+            expected_email=execute_sql(c,'SELECT email FROM customer_records WHERE company_id=:tenant AND id=:customer',(cid,customer_id)).fetchone()['email']
+        assert f'value="{expected_email}"' in receipt_email.text
         assert 'width:100%;min-height:12em' in receipt_email.text and 'rows="18"' in receipt_email.text
         assert 'font-family:Verdana, Geneva, sans-serif' in receipt_email.text
         assert outsider.get('/setup/presentation').status_code==403
@@ -298,8 +301,13 @@ def main() -> None:
             assert decide_message(cancelled_ref,'send').status_code==303 and transport.call_count==0
             sent_ref=preview_message()
             assert client.post(communications_url+'/decision',data={'csrf':'invalid','reference':sent_ref,'decision':'send'}).status_code==403
+            # The approved preview retains the font even if another staff member
+            # changes the client preference before the Send decision.
+            assert client.post('/setup/presentation',data=dict(font_data,email_font='Calibri'),follow_redirects=False).status_code==303
             assert decide_message(sent_ref,'send').status_code==303 and transport.call_count==1
+            assert transport.call_args.args[1]['email_font']=='Verdana'
             assert decide_message(sent_ref,'send').status_code==303 and transport.call_count==1
+            assert client.post('/setup/presentation',data=font_data,follow_redirects=False).status_code==303
             history_page=client.get(communications_url)
             assert 'Test transport accepted' in history_page.text and 'Cancelled - not sent' in history_page.text
             assert sent_ref in history_page.text and 'Customer-approved example &lt;private markup&gt;' in history_page.text
@@ -307,6 +315,20 @@ def main() -> None:
             composed=client.get(communications_url+'?kind=summary')
             stamp=re.search(r'name="source_hash" value="([a-f0-9]+)"',composed.text).group(1)
             stale_ref=preview_message('summary',stamp)
+        # Exercise the genuine MIME composition without contacting any provider.
+        from online.webv1_customer_communications import deliver
+        with patch('online.webv1_customer_communications.delivery_config',return_value={
+                'host':'smtp.example.test','port':465,'sender':'sender@example.test','username':'test','password':'test'}), patch('online.webv1_customer_communications.smtplib.SMTP_SSL') as smtp:
+            server=smtp.return_value.__enter__.return_value
+            server.send_message.return_value={}
+            content='First line 2035-06-10 &amp; <private markup>\nSecond line'
+            outcome,_=deliver(cid,dict(recipient='customer@example.test',subject='Test',reference='test',
+                                      message=content,email_font='Verdana'))
+            assert outcome=='accepted'
+            mime=server.send_message.call_args.args[0]
+            assert mime.get_body(preferencelist=('plain',)).get_content().rstrip('\n')==content
+            html=mime.get_body(preferencelist=('html',)).get_content()
+            assert 'Verdana, Geneva, sans-serif' in html and '&amp;amp; &lt;private markup&gt;<br>Second line' in html
         with patch.dict(__import__('os').environ,{'DBS_SMTP_CONFIG_JSON':'{}'}):
             unsent_ref=preview_message()
             assert decide_message(unsent_ref,'send').status_code==303

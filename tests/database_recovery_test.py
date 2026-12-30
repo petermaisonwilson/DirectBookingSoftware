@@ -106,6 +106,47 @@ class RecoveryTests(OperationalJourneyTests):
         finally:
             engine.dispose()
 
+    def test_font_preferences_upgrade_preserves_existing_setup(self):
+        from alembic import op
+        path = Path(self.temp.name) / 'font-upgrade.sqlite'
+        if self.db.dialect_name == 'postgresql':
+            empty = create_app(path,seed_demo=False)
+            target = empty.state.database.config.database_url
+        else:
+            target = 'sqlite:///' + str(path)
+        config = Config('alembic.ini')
+        config.set_main_option('sqlalchemy.url',target.replace('%','%%'))
+        prior = '0015_payment_corrections'
+        if self.db.dialect_name == 'postgresql':
+            command.downgrade(config,prior)
+        else:
+            command.upgrade(config,prior)
+        engine = create_engine(target)
+        original = op.add_column
+        def fail(table,column,*args,**kwargs):
+            result = original(table,column,*args,**kwargs)
+            if table == 'companies' and column.name == 'system_font':
+                raise RuntimeError('Injected failure after font DDL')
+            return result
+        try:
+            with engine.begin() as c:
+                c.execute(text("INSERT INTO companies(id,name,contact_email,created_at) VALUES (10,'Existing client','existing@example.test','2026-01-01')"))
+                c.execute(text("INSERT INTO setup_years(company_id,year) VALUES (10,2038)"))
+            with patch.object(op,'add_column',side_effect=fail):
+                with self.assertRaisesRegex(RuntimeError,'Injected failure'):
+                    command.upgrade(config,'head')
+            self.assertNotIn('system_font',{col['name'] for col in inspect(engine).get_columns('companies')})
+            with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),prior)
+            command.upgrade(config,'head')
+            command.upgrade(config,'head')
+            with engine.connect() as c:
+                row=c.execute(text('SELECT name,contact_email,system_font,email_font FROM companies WHERE id=10')).one()
+                self.assertEqual(tuple(row),('Existing client','existing@example.test','Arial','Arial'))
+                self.assertEqual(c.execute(text('SELECT year FROM setup_years WHERE company_id=10')).scalar_one(),2038)
+        finally:
+            engine.dispose()
+
     def test_native_backup_restore_and_failed_restore_recovery(self):
         # Generate representative records through the existing HTTP acceptance
         # journey: customer, enquiry, payment, amendment, cancellation, refund,
@@ -118,6 +159,9 @@ class RecoveryTests(OperationalJourneyTests):
             'replacement_amount':'200','payment_method_id':str(self.cash),'payment_date':'2038-05-01'},follow_redirects=False)
         self.assertEqual(correction.status_code,303,correction.text)
         self.assertEqual(self.scalar('SELECT COUNT(*) FROM booking_payment_voids WHERE company_id=:tenant',(self.cid,)),1)
+        fonts = self.clients[0].post('/setup/presentation',data={
+            'csrf':self.csrf(),'system_font':'Georgia','email_font':'Verdana'},follow_redirects=False)
+        self.assertEqual(fonts.status_code,303,fonts.text)
         before = self.snapshot()
         if self.db.dialect_name == 'postgresql':
             with self.db.connect() as c:
@@ -160,6 +204,7 @@ class RecoveryTests(OperationalJourneyTests):
         restarted = create_app(self.db.path or Path(self.temp.name) / 'operational.sqlite', seed_demo=False)
         register_web_v1(restarted)
         self.assertEqual(restarted.state.database.dialect_name, self.db.dialect_name)
+        self.assertIn('font-family: Georgia, Times, serif',self.clients[0].get('/setup').text)
         self.new_element('After restore: sequence continuity')
         rid = int(self.scalar('SELECT id FROM reservations WHERE company_id=:tenant', (self.cid,)))
         response = self.clients[0].post(f'/operations/reservations/{rid}/refunds', data={
@@ -221,6 +266,7 @@ class RecoveryTests(OperationalJourneyTests):
 
 if __name__ == '__main__':
     names = ('test_payment_correction_upgrade_failure_rolls_back_and_retries',
+             'test_font_preferences_upgrade_preserves_existing_setup',
              'test_empty_initialisation_and_repeatable_schema_upgrade',
              'test_native_backup_restore_and_failed_restore_recovery',
              'test_connection_failure_is_explicit_and_connection_can_recover',

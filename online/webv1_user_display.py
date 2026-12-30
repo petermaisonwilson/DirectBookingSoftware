@@ -28,8 +28,11 @@ def install_user_display_rules(app) -> None:
         # If a stored/display value was already escaped before esc() saw it,
         # the browser would otherwise show the literal text "&amp;".  One layer
         # of HTML escaping is correct and renders as a plain '&'.
-        while '&amp;amp;' in text:
-            text = text.replace('&amp;amp;', '&amp;')
+        # Free-text email content must be rendered exactly as entered, even
+        # if it intentionally contains an HTML entity as literal text.
+        if '/communications' not in request.url.path:
+            while '&amp;amp;' in text:
+                text = text.replace('&amp;amp;', '&amp;')
 
         text = text.replace('<html>', '<html lang="en-GB">', 1)
 

@@ -203,6 +203,32 @@ def main():
             page.wait_for_url(re.compile(rf'/operations/reservations/{finance_rid}\?'))
             assert 'Voided: Browser payment typo' in page.locator('main').inner_text()
             assert 'Outstanding: €50.00' in page.locator('main').inner_text()
+            # Exercise the actual receipt-to-email journey and both independent fonts.
+            page.goto(base+'/setup/presentation')
+            page.locator('#system-font').select_option('Georgia')
+            page.locator('#email-font').select_option('Verdana')
+            page.get_by_role('button',name='Save font preferences').click()
+            assert 'Georgia' in page.locator('html').evaluate('(el)=>getComputedStyle(el).fontFamily')
+            receipt_id=fixture.scalar('SELECT MAX(id) FROM booking_payments WHERE reservation_id=:id',(finance_rid,))
+            page.goto(base+f'/operations/reservations/{finance_rid}/documents?kind=payment&payment_id={receipt_id}')
+            assert page.get_by_role('heading',name='Payment acknowledgement',exact=True).is_visible()
+            assert 'Georgia' in page.locator('body').evaluate('(el)=>getComputedStyle(el).fontFamily')
+            page.get_by_role('link',name='Email to customer').click()
+            message=page.locator('#email-message')
+            assert 'Correct receipt' in message.input_value()
+            assert page.locator('[name="recipient"]').input_value()=='race@example.test'
+            assert 'Verdana' in message.evaluate('(el)=>getComputedStyle(el).fontFamily')
+            assert abs(message.bounding_box()['width']-page.locator('form[action$="/preview"]').bounding_box()['width'])<3
+            assert message.evaluate('(el)=>el.clientHeight / parseFloat(getComputedStyle(el).lineHeight)')>=10
+            exact='Keep 2038-05-01 and &amp; exactly'
+            message.fill(exact)
+            page.get_by_role('button',name='Review email').click()
+            assert page.locator('pre[data-exact-message]').inner_text()==exact
+            page.get_by_role('button',name='Cancel',exact=True).click()
+            page.wait_for_url(re.compile('/communications'))
+            page.get_by_text('Exact message and event history',exact=True).click()
+            assert page.locator('pre[data-exact-message]').inner_text()==exact
+            page.goto(base+f'/operations/reservations/{finance_rid}')
             payment_amount=page.locator('form[action$="/payments"] input[name="amount"]')
             assert payment_amount.get_attribute('max') == '50.00'
             payment_amount.fill('50.01')
