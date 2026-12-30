@@ -84,8 +84,19 @@ def delivery_config(cid):
         value=json.loads(os.environ.get('DBS_SMTP_CONFIG_JSON','{}')).get(str(cid))
         if not isinstance(value,dict):
             return None
-        return dict(host=str(value['host']),port=int(value.get('port',465)),
-                    sender=_address(value['sender']),username=str(value['username']),password=str(value['password']))
+        if not all(isinstance(value.get(key),str) for key in ('host','sender','username','password')):
+            return None
+        host=value['host'].strip()
+        mode=value.get('tls_mode','implicit')
+        if mode not in ('implicit','starttls'):
+            return None
+        port=int(value.get('port',465 if mode=='implicit' else 587))
+        username=value['username']
+        password=value['password']
+        if not host or any(ch.isspace() for ch in host) or not 1<=port<=65535 or not username or not password:
+            return None
+        return dict(host=host,port=port,tls_mode=mode,sender=_address(value['sender']),
+                    username=username,password=password)
     except (ValueError,TypeError,KeyError,AttributeError):
         return None
 
@@ -95,29 +106,63 @@ def email_html(details):
     return f'<html><body><div style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap">{text}</div></body></html>'
 
 
-def deliver(cid,details):
-    """Return a safe provider outcome; never claim confirmed inbox delivery."""
-    config=delivery_config(cid)
+_CONFIG_UNSET=object()
+
+
+def _message_id(details,sender):
+    return f'<{details["reference"]}@{sender.split("@")[-1]}>'
+
+
+def deliver(cid,details,*,config=_CONFIG_UNSET):
+    """Authenticated TLS SMTP; explicit rejection vs uncertain DATA outcome.
+
+    The caller may pass the exact configuration captured at approval. Secrets
+    never go into the message, browser or immutable history.
+    """
+    if config is _CONFIG_UNSET:
+        config=delivery_config(cid)
     if not config:
         return 'not_sent','No verified email service configured for this client.'
+    sender=config['sender']
     message=EmailMessage()
-    message['From']=config['sender'];message['To']=details['recipient']
+    message['From']=sender;message['To']=details['recipient']
     message['Subject']=details['subject']
-    message['Message-ID']=f'<{details["reference"]}@{config["sender"].split("@")[-1]}>'
+    message['Message-ID']=_message_id(details,sender)
     message.set_content(details['message'])
-    # Mail clients that support HTML use the chosen font, with an exact plain-text fallback.
     message.add_alternative(email_html(details),subtype='html')
+    server=None
+    transmitting=False
     try:
-        with smtplib.SMTP_SSL(config['host'],config['port'],timeout=15,context=ssl.create_default_context()) as server:
-            server.login(config['username'],config['password'])
-            refused=server.send_message(message)
-            if refused:
-                return 'not_sent','Mail provider refused the recipient.'
+        tls=ssl.create_default_context()
+        if config.get('tls_mode','implicit')=='starttls':
+            server=smtplib.SMTP(config['host'],config['port'],timeout=15)
+            server.ehlo()
+            server.starttls(context=tls)
+            server.ehlo()
+        else:
+            server=smtplib.SMTP_SSL(config['host'],config['port'],timeout=15,context=tls)
+        server.login(config['username'],config['password'])
+        transmitting=True
+        refused=server.send_message(message)
+        if refused:
+            return 'not_sent','Mail provider refused the recipient.'
         return 'accepted','Accepted by the mail provider; inbox delivery is not guaranteed.'
-    except (smtplib.SMTPAuthenticationError,smtplib.SMTPRecipientsRefused,smtplib.SMTPSenderRefused):
-        return 'not_sent','Mail provider refused authentication, sender or recipient.'
+    except (smtplib.SMTPAuthenticationError,smtplib.SMTPRecipientsRefused,smtplib.SMTPSenderRefused,smtplib.SMTPDataError):
+        return 'not_sent','Mail provider explicitly rejected the authentication or message.'
     except (OSError,smtplib.SMTPException):
+        if not transmitting:
+            return 'not_sent','Could not establish an authenticated TLS connection. No message submitted.'
         return 'uncertain','Delivery is not confirmed. Check the provider before manually resending.'
+    finally:
+        if server is not None:
+            # A failed QUIT cannot undo a successful DATA response. Always
+            # close, without replacing the definitive SMTP outcome.
+            try:
+                server.quit()
+            except (OSError,smtplib.SMTPException):
+                pass
+            finally:
+                server.close()
 
 
 def _local(value):
@@ -174,14 +219,19 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
         state={'COMMUNICATION_PREVIEW':'Preview only','COMMUNICATION_CANCELLED':'Cancelled - not sent',
                'COMMUNICATION_APPROVED':'Approved - outcome unknown; check before resending',
                'COMMUNICATION_RESULT':result.get('outcome','Unknown')}.get(last['event_type'],'Unknown')
+        approval=next((e['after'] for e in events if e['event_type']=='COMMUNICATION_APPROVED'),None) or {}
+        sender=approval.get('sender') or details.get('sender')
+        sender_label=sender or 'Not configured / not recorded'
+        message_id=approval.get('message_id')
+        provider_identity=(f'<br>SMTP Message-ID (attempt): <span data-exact-message>{esc(message_id)}</span>' if message_id else '')
         trail=''.join(f'<li>{esc(_local(e["created_at"]))} | {esc(e["actor"])} | {esc(e["event_type"].replace("COMMUNICATION_","").title())} {esc((e["after"] or {}).get("result",""))}</li>' for e in events)
         hist.append(f'<section class="card"><h3><span data-exact-message>{esc(details["subject"])}</span> — {esc(state)}</h3>'
-            f'<p>Reference: {esc(ref)}<br>To: <span data-exact-message>{esc(details["recipient"])}</span><br>Type: {esc(details["type"])}</p>'
+            f'<p>Reference: {esc(ref)}<br>From: <span data-exact-message>{esc(sender_label)}</span><br>To: <span data-exact-message>{esc(details["recipient"])}</span>{provider_identity}<br>Type: {esc(details["type"])}</p>'
             f'<details><summary>Exact message and event history</summary><pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>'
             f'<p>Attachments: none</p><ul>{trail}</ul></details>'
             f'<p><a href="{base}?resend={quote(ref)}">Copy for new authorised send</a></p></section>')
     body=f'''<h1>Customer communications</h1><p><a href="/operations/reservations/{rid}">Return to reservation</a></p>
-    <p>{esc(notice)}</p><p>{'Email provider configured.' if config else 'Email delivery is not configured for this client. No message can be sent.'}</p>
+    <p>{esc(notice)}</p><p>{('Configured sender: '+esc(config['sender'])+'. Delivery requires approval.') if config else 'Email delivery is not configured for this client. No message can be sent.'}</p>
     <p><a href="{base}?kind=summary">Compose current customer document</a> | <a href="{base}">Free-text email</a></p>
     <div class="card"><h2>Compose email</h2><form method="post" action="{base}/preview">
     <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
@@ -217,7 +267,8 @@ def _prepare(database,context,cid,rid,data):
         source_hash=_checksum(doc) if doc else ''
         if doc and data.get('source_hash')!=source_hash:
             raise HTTPException(409,'Reservation changed. Reopen composition to review current details.')
-        details=dict(reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
+        config=delivery_config(cid)
+        details=dict(sender=config['sender'] if config else None,reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
                      type=doc['title'] if doc else 'Free-text email',kind=kind,payment_id=pid,
                      source_hash=source_hash,attachments=[],email_font=preference(context,"email_font"))
         _event(database,context,c,master,'COMMUNICATION_PREVIEW',details)
@@ -243,16 +294,21 @@ def _approve(database,context,cid,rid,ref,decision):
             current=document_for(c,cid,rid,kind=details['kind'],payment_id=details['payment_id'])
             if _checksum(current)!=details['source_hash']:
                 raise HTTPException(409,'Reservation changed. Prepare a new message before sending.')
+        config=delivery_config(cid)
+        sender=config['sender'] if config else None
+        if sender!=details.get('sender'):
+            raise HTTPException(409,'Configured sender changed. Prepare a new message before sending.')
+        message_id=_message_id(details,sender) if sender else None
         # Persist an approval/claim before any external side effect. A duplicate
         # POST, browser refresh or crash cannot trigger an automatic resend.
-        _event(database,context,c,master,'COMMUNICATION_APPROVED',{'reference':ref,'recipient':details['recipient']})
+        _event(database,context,c,master,'COMMUNICATION_APPROVED',{'reference':ref,'recipient':details['recipient'],'sender':sender,'message_id':message_id})
     try:
-        outcome,label=deliver(cid,details)
+        outcome,label=deliver(cid,details,config=config)
     except Exception:
         outcome,label='uncertain','Delivery is not confirmed. Check the provider before manually resending.'
     with database.reservation_write_transaction(cid) as c:
         master=_master(c,cid,rid)
-        _event(database,context,c,master,'COMMUNICATION_RESULT',dict(reference=ref,outcome=outcome,result=label))
+        _event(database,context,c,master,'COMMUNICATION_RESULT',dict(reference=ref,outcome=outcome,result=label,sender=sender,message_id=message_id))
     return label
 
 
@@ -272,7 +328,7 @@ def register_customer_communication_routes(app):
         details=await run_in_threadpool(_prepare,database,context,cid,reservation_id,data)
         base=_url(reservation_id)
         return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">
-        <p><strong>To:</strong> <span data-exact-message>{esc(details['recipient'])}</span><br><strong>Subject:</strong> <span data-exact-message>{esc(details['subject'])}</span></p>
+        <p><strong>From:</strong> <span data-exact-message>{esc(details.get('sender') or 'Not configured')}</span><br><strong>To:</strong> <span data-exact-message>{esc(details['recipient'])}</span><br><strong>Subject:</strong> <span data-exact-message>{esc(details['subject'])}</span></p>
         <pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap;overflow-wrap:anywhere">{esc(details['message'])}</pre><p>Attachments: none</p>
         <form method="post" action="{base}/decision"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
         <input type="hidden" name="reference" value="{esc(details['reference'])}">

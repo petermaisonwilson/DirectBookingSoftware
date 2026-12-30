@@ -123,3 +123,54 @@ operational and recovery commands must pass before the dependent Windows build,
 packaging or release can succeed. Repository branch protection is a separate
 GitHub administrative setting; workflow failure alone does not prevent a user
 with write permission from bypassing review or merging manually.
+
+
+## Customer email delivery (deployment configuration)
+
+Email delivery is disabled by default. Each client needs an independent approved
+SMTP identity configured in the process environment as `DBS_SMTP_CONFIG_JSON`.
+The object is keyed by the actual numeric company ID (as a string); missing or
+invalid configuration never falls back to another client. Provision these
+credentials through the selected host's secret management, not via Git,
+customer records, a Setup form, a shared screenshot or an audit record.
+
+Illustrative structure only (replace the placeholder values using the approved
+provider and actual client ID):
+
+```json
+{
+  "123": {
+    "host": "smtp.example.test",
+    "port": 465,
+    "tls_mode": "implicit",
+    "sender": "approved-sender@example.test",
+    "username": "PROVIDER_ACCOUNT",
+    "password": "DEPLOYMENT_SECRET"
+  }
+}
+```
+
+Use `tls_mode: "implicit"` for implicit TLS (default port 465), or
+`tls_mode: "starttls"` with the provider's submission port (default 587).
+Both require valid server certificates and authenticated SMTP; there is no
+plaintext fallback. Use the provider's verified From address. Restart the
+service after updating its protected configuration.
+
+Only staff can prepare and approve a customer communication. The From address
+is shown at review; a changed sender requires a new review. The stored preview,
+approval and result preserve the approved content, recipient, actual configured
+sender, unique message identifier, actor, time and result. The application stores
+no SMTP password in those records.
+
+An SMTP acceptance is not evidence that a customer received mail in their inbox.
+Explicit rejection or failure before submission is recorded as not sent. A lost
+or ambiguous provider response during transmission is recorded as uncertain;
+check provider logs before any new manual resend. Automatic retries are disabled.
+A copy for resend is a separate preview and approval with a different identifier.
+Do not enable a client's live SMTP identity until an authorised controlled test
+to an owned test mailbox has succeeded.
+
+Automated acceptance uses actual TLS SMTP loopback connections to a disposable
+non-relaying sink, with no external mail and only synthetic accounts. The
+operational acceptance suite requires OpenSSL's CLI to generate the ephemeral
+test certificate, not for DBS's production runtime.

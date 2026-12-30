@@ -319,7 +319,7 @@ def main() -> None:
         from online.webv1_customer_communications import deliver
         with patch('online.webv1_customer_communications.delivery_config',return_value={
                 'host':'smtp.example.test','port':465,'sender':'sender@example.test','username':'test','password':'test'}), patch('online.webv1_customer_communications.smtplib.SMTP_SSL') as smtp:
-            server=smtp.return_value.__enter__.return_value
+            server=smtp.return_value
             server.send_message.return_value={}
             content='First line 2035-06-10 &amp; <private markup>\nSecond line'
             outcome,_=deliver(cid,dict(recipient='customer@example.test',subject='Test',reference='test',
