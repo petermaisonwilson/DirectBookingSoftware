@@ -41,7 +41,7 @@ def install_user_display_rules(app) -> None:
   const formatNode = node => {
     if (!node || node.nodeType !== Node.TEXT_NODE) return;
     const p = node.parentElement;
-    if (!p || /^(SCRIPT|STYLE|TEXTAREA|OPTION)$/.test(p.tagName)) return;
+    if (!p || /^(SCRIPT|STYLE|TEXTAREA|OPTION)$/.test(p.tagName) || p.closest('[data-exact-message]')) return;
     const next = formatText(node.nodeValue);
     if (next !== node.nodeValue) node.nodeValue = next;
   };

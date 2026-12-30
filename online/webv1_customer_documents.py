@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from .app import esc
+from .font_preferences import font_stack, preference
 from .setup015_core import context_for, working_company
 from .sql import execute_sql
 from .webv1_duration_display import _duration
@@ -193,13 +194,16 @@ def document_text(doc):
     return '\n'.join(parts)
 
 
-def render_document(doc, rid):
+def render_document(doc, rid, *, kind="summary", payment_id=None, font="Arial"):
+    email_path=f"/operations/reservations/{int(rid)}/communications?kind={kind}"
+    if kind=="payment":
+        email_path += f"&payment_id={int(payment_id)}"
     sections = ''.join('<section><h2>'+esc(heading)+'</h2><dl>'+''.join(
         '<dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd>' for label,value in details if value not in ('',None))+'</dl></section>'
         for heading,details in doc['blocks'])
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>{esc(doc['title'])} - {esc(doc['reference'])}</title><style>
-body{{font:16px/1.45 Arial,sans-serif;color:#243746;max-width:760px;margin:2rem auto;padding:0 1rem}}
+body{{font:16px/1.45 {font_stack(font)};color:#243746;max-width:760px;margin:2rem auto;padding:0 1rem}}
 h1{{font-size:1.75rem;margin:.5rem 0}}h2{{font-size:1.1rem;border-bottom:1px solid #bacbd4;padding-bottom:.3rem}}
 dl{{display:grid;grid-template-columns: minmax(9rem, 1fr) 2fr;gap:.3rem 1rem;margin:0}}
 dt{{font-weight:bold}}dd{{margin:0;overflow-wrap:anywhere}}section{{margin:1rem 0;break-inside:avoid}}
@@ -207,7 +211,8 @@ nav{{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;margin-bottom:1.5re
 button{{padding:.5rem .9rem;font:inherit;cursor:pointer}}footer{{border-top:1px solid #bacbd4;margin-top:1.5rem;padding-top:.75rem}}
 @media print{{nav{{display:none}}body{{margin:0;padding:0;max-width:none;color:black;font-size:11pt}}}}
 </style></head><body><nav><a href="/operations/reservations/{int(rid)}">Return to reservation</a>
-<button type="button" onclick="window.print()">Print / save as PDF</button></nav>
+<button type="button" onclick="window.print()">Print / save as PDF</button>
+<a class="email-customer" href="{esc(email_path)}">Email to customer</a></nav>
 <header><strong>{esc(doc['business'])}</strong><h1>{esc(doc['title'])}</h1>
 <p>Reference: {esc(doc['reference'])}<br>Customer: {esc(doc['customer'])}</p></header>
 {sections}<footer>{esc(doc['contact_email'])} {esc(doc['phone'])}</footer></body></html>"""
@@ -224,4 +229,4 @@ def register_customer_document_routes(app):
         # finance change from mixing document data across different versions.
         with database.reservation_write_transaction(cid) as c:
             doc = document_for(c,cid,reservation_id,kind=kind,payment_id=payment_id)
-        return HTMLResponse(render_document(doc,reservation_id),headers={'Cache-Control':'no-store'})
+        return HTMLResponse(render_document(doc,reservation_id,kind=kind,payment_id=payment_id,font=preference(context,"system_font")),headers={'Cache-Control':'no-store'})

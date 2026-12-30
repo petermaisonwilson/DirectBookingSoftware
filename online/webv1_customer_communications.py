@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from .app import esc, form_data, layout
+from .font_preferences import DEFAULT_FONT, font_stack, preference
 from .setup015_core import audit, context_for, require_csrf, working_company
 from .sql import execute_sql
 from .webv1_customer_documents import document_for, document_text
@@ -89,6 +90,11 @@ def delivery_config(cid):
         return None
 
 
+def email_html(details):
+    text=esc(details['message']).replace('\r\n','\n').replace('\r','\n').replace('\n','<br>\n')
+    return f'<html><body><div style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap">{text}</div></body></html>'
+
+
 def deliver(cid,details):
     """Return a safe provider outcome; never claim confirmed inbox delivery."""
     config=delivery_config(cid)
@@ -99,6 +105,8 @@ def deliver(cid,details):
     message['Subject']=details['subject']
     message['Message-ID']=f'<{details["reference"]}@{config["sender"].split("@")[-1]}>'
     message.set_content(details['message'])
+    # Mail clients that support HTML use the chosen font, with an exact plain-text fallback.
+    message.add_alternative(email_html(details),subtype='html')
     try:
         with smtplib.SMTP_SSL(config['host'],config['port'],timeout=15,context=ssl.create_default_context()) as server:
             server.login(config['username'],config['password'])
@@ -169,7 +177,7 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
         trail=''.join(f'<li>{esc(_local(e["created_at"]))} | {esc(e["actor"])} | {esc(e["event_type"].replace("COMMUNICATION_","").title())} {esc((e["after"] or {}).get("result",""))}</li>' for e in events)
         hist.append(f'<section class="card"><h3>{esc(details["subject"])} — {esc(state)}</h3>'
             f'<p>Reference: {esc(ref)}<br>To: {esc(details["recipient"])}<br>Type: {esc(details["type"])}</p>'
-            f'<details><summary>Exact message and event history</summary><pre style="white-space:pre-wrap">{esc(details["message"])}</pre>'
+            f'<details><summary>Exact message and event history</summary><pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>'
             f'<p>Attachments: none</p><ul>{trail}</ul></details>'
             f'<p><a href="{base}?resend={quote(ref)}">Copy for new authorised send</a></p></section>')
     body=f'''<h1>Customer communications</h1><p><a href="/operations/reservations/{rid}">Return to reservation</a></p>
@@ -181,7 +189,7 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
     <input type="hidden" name="source_hash" value="{esc(source_hash)}">
     <label>Recipient</label><input type="email" name="recipient" required value="{esc(recipient)}" maxlength="254">
     <label>Subject</label><input name="subject" required value="{esc(subject)}" maxlength="200">
-    <label>Message</label><textarea name="message" rows="18" maxlength="50000" required>{esc(message)}</textarea>
+    <label for="email-message">Message</label><textarea id="email-message" name="message" rows="18" style="display:block;width:100%;min-height:12em;resize:vertical;font-family:{esc(font_stack(preference(context,"email_font")))};font-size:11pt;line-height:1.45;padding:10px;border:1px solid #aeb8c4;border-radius:6px" maxlength="50000" required>{esc(message)}</textarea>
     <p>Attachments: none. Customer document content is included in the message.</p>
     <button>Review email</button></form></div><h2>Communication history</h2>
     {''.join(hist) or '<p>No customer communications recorded.</p>'}'''
@@ -211,7 +219,7 @@ def _prepare(database,context,cid,rid,data):
             raise HTTPException(409,'Reservation changed. Reopen composition to review current details.')
         details=dict(reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
                      type=doc['title'] if doc else 'Free-text email',kind=kind,payment_id=pid,
-                     source_hash=source_hash,attachments=[])
+                     source_hash=source_hash,attachments=[],email_font=preference(context,"email_font"))
         _event(database,context,c,master,'COMMUNICATION_PREVIEW',details)
     return details
 
@@ -265,7 +273,7 @@ def register_customer_communication_routes(app):
         base=_url(reservation_id)
         return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">
         <p><strong>To:</strong> {esc(details['recipient'])}<br><strong>Subject:</strong> {esc(details['subject'])}</p>
-        <pre style="white-space:pre-wrap">{esc(details['message'])}</pre><p>Attachments: none</p>
+        <pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap;overflow-wrap:anywhere">{esc(details['message'])}</pre><p>Attachments: none</p>
         <form method="post" action="{base}/decision"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
         <input type="hidden" name="reference" value="{esc(details['reference'])}">
         <button name="decision" value="send">Send</button> <button class="secondary" name="decision" value="cancel">Cancel</button></form></div>''')

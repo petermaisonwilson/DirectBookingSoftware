@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from . import BUILD, BUILD_VERSION
 from .database import OnlineDatabase
+from .font_preferences import font_stack, preference
 from .config import RuntimeConfig
 from .security import verify_password
 from .webv1_hold_warning_ui import hold_warning_markup
@@ -39,9 +40,9 @@ async def form_data(request: Request) -> dict[str, str]:
     return {key: values[-1] if values else "" for key, values in parsed.items()}
 
 
-def css() -> str:
+def css(font='Arial') -> str:
     return """
-    :root { font-family: Arial, Helvetica, sans-serif; color:#1f2937; background:#f3f5f7; }
+    :root { font-family: FONT_STACK; color:#1f2937; background:#f3f5f7; }
     * { box-sizing:border-box; }
     body { margin:0; }
     header { background:#17324d; color:white; padding:14px 22px; display:flex; justify-content:space-between; align-items:center; gap:20px; }
@@ -68,7 +69,8 @@ def css() -> str:
     .ok { background:#e9f7ec; border:1px solid #9acaa2; padding:10px; border-radius:6px; margin-bottom:12px; }
     .login { max-width:520px; margin:50px auto; }
     code { background:#eef1f4; padding:2px 5px; border-radius:4px; }
-    """
+    input, select, textarea, button, pre, code { font-family:inherit; }
+    """.replace('FONT_STACK',font_stack(font),1)
 
 
 def layout(title: str, body: str, context=None, *, monitor_holds: bool = False) -> str:
@@ -95,7 +97,7 @@ def layout(title: str, body: str, context=None, *, monitor_holds: bool = False) 
     hold_warning = hold_warning_markup(context, monitor_holds=monitor_holds)
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} — DBS</title><style>{css()}</style></head>
+<title>{esc(title)} — DBS</title><style>{css(preference(context,"system_font"))}</style></head>
 <body><header><div><strong>DBS</strong> <span class="muted" style="color:#c9d5df">Online Build {BUILD} {BUILD_VERSION}</span></div>{nav}</header>
 {support}<main>{body}</main>{hold_warning}</body></html>"""
 

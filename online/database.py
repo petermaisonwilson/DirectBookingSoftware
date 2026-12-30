@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS companies (
     contact_email TEXT NOT NULL DEFAULT '',
     phone TEXT NOT NULL DEFAULT '',
     currency TEXT NOT NULL DEFAULT 'EUR',
+    system_font TEXT NOT NULL DEFAULT 'Arial',
+    email_font TEXT NOT NULL DEFAULT 'Arial',
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -201,6 +203,9 @@ class OnlineDatabase:
                 company_columns={str(r['name']) for r in connection.execute('PRAGMA table_info(companies)').fetchall()}
                 if 'currency' not in company_columns:
                     connection.execute("ALTER TABLE companies ADD COLUMN currency TEXT NOT NULL DEFAULT 'EUR'")
+                for font_column in ('system_font','email_font'):
+                    if font_column not in company_columns:
+                        connection.execute(f"ALTER TABLE companies ADD COLUMN {font_column} TEXT NOT NULL DEFAULT 'Arial'")
         else:
             assert self.engine is not None
             required = {"companies", "users", "sessions", "audit_log"}
@@ -210,6 +215,9 @@ class OnlineDatabase:
                 raise RuntimeError(
                     "PostgreSQL schema is not migrated; missing tables: " + ", ".join(sorted(missing))
                 )
+            company_columns={column['name'] for column in inspect(self.engine).get_columns('companies')}
+            if not {'system_font','email_font'} <= company_columns:
+                raise RuntimeError('Run the DBS Alembic migrations before starting PostgreSQL: font preferences are missing')
         if seed_demo:
             self.seed_demo_data()
 
@@ -320,7 +328,9 @@ class OnlineDatabase:
         query = """
             SELECT s.token,s.csrf_token,s.acting_company_id,s.expires_at,
                    u.id AS user_id,u.company_id,u.role,u.first_name,u.last_name,u.email,
-                   c.name AS company_name, ac.name AS acting_company_name
+                   c.name AS company_name, ac.name AS acting_company_name,
+                   COALESCE(ac.system_font,c.system_font,'Arial') AS system_font,
+                   COALESCE(ac.email_font,c.email_font,'Arial') AS email_font
             FROM sessions s
             JOIN users u ON u.id=s.user_id
             LEFT JOIN companies c ON c.id=u.company_id

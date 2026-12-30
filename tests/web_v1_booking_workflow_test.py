@@ -260,6 +260,24 @@ def main() -> None:
         communications_url=f'/operations/reservations/{reservation_id}/communications'
         assert other.get(communications_url).status_code==404
         assert outsider.get(communications_url).status_code==403
+        settings = client.get('/setup/presentation')
+        assert settings.status_code==200 and 'System and printable document font' in settings.text
+        font_data={'csrf':csrf,'system_font':'Georgia','email_font':'Verdana'}
+        assert client.post('/setup/presentation',data=dict(font_data,csrf='bad')).status_code==403
+        assert client.post('/setup/presentation',data=dict(font_data,email_font='invalid')).status_code==400
+        assert client.post('/setup/presentation',data=font_data,follow_redirects=False).status_code==303
+        assert 'font-family: Georgia, Times, serif' in client.get('/setup').text
+        assert 'font-family: Arial, Helvetica, sans-serif' in other.get('/setup').text
+        updated_receipt=client.get(document_url,params={'kind':'payment','payment_id':receipt_id})
+        assert 'Georgia, Times, serif' in updated_receipt.text
+        receipt_link=f'{communications_url}?kind=payment&amp;payment_id={receipt_id}'
+        assert receipt_link in updated_receipt.text and 'Email to customer' in updated_receipt.text
+        receipt_email=client.get(communications_url,params={'kind':'payment','payment_id':receipt_id})
+        assert receipt_email.status_code==200 and 'DEP-1' in receipt_email.text
+        assert 'width:100%;min-height:12em' in receipt_email.text and 'rows="18"' in receipt_email.text
+        assert 'font-family:Verdana, Geneva, sans-serif' in receipt_email.text
+        assert outsider.get('/setup/presentation').status_code==403
+
         from unittest.mock import patch
         def preview_message(kind='free',source_hash=''):
             response=client.post(communications_url+'/preview',data={'csrf':csrf,'kind':kind,
@@ -267,6 +285,8 @@ def main() -> None:
                 'message':'Customer-approved example <private markup>'})
             assert response.status_code==200,response.text
             assert 'Customer-approved example &lt;private markup&gt;' in response.text
+            assert 'font-family:Verdana, Geneva, sans-serif' in response.text
+
             return re.search(r'name="reference" value="([a-f0-9]+)"',response.text).group(1)
         def decide_message(ref,decision):
             return client.post(communications_url+'/decision',data={'csrf':csrf,'reference':ref,'decision':decision},follow_redirects=False)
