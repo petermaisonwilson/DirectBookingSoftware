@@ -198,6 +198,7 @@ def render_document(doc, rid, *, kind="summary", payment_id=None, font="Arial"):
     email_path=f"/operations/reservations/{int(rid)}/communications?kind={kind}"
     if kind=="payment":
         email_path += f"&payment_id={int(payment_id)}"
+    email_path += "#compose-email"
     sections = ''.join('<section><h2>'+esc(heading)+'</h2><dl>'+''.join(
         '<dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd>' for label,value in details if value not in ('',None))+'</dl></section>'
         for heading,details in doc['blocks'])

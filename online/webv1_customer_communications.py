@@ -213,11 +213,13 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
             f'<p>Reference: {esc(ref)}<br>From: <span data-exact-message>{esc(sender_label)}</span><br>To: <span data-exact-message>{esc(details["recipient"])}</span>{provider_identity}<br>Type: {esc(details["type"])}</p>'
             f'<details><summary>Exact message and event history</summary><pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>'
             f'<p>Attachments: none</p><ul>{trail}</ul></details>'
-            f'<p><a href="{base}?resend={quote(ref)}">Copy for new authorised send</a></p></section>')
+            f'<p><a href="{base}?resend={quote(ref)}#compose-email">Copy for new authorised send</a></p></section>')
     body=f'''<h1>Customer communications</h1><p><a href="/operations/reservations/{rid}">Return to reservation</a></p>
     <p>{esc(notice)}</p><p>{('Configured sender: '+esc(config['sender'])+'. Delivery requires approval.') if config else 'Email delivery is not configured for this client. No message can be sent.'}</p>
-    <p><a href="{base}?kind=summary">Compose current customer document</a> | <a href="{base}">Free-text email</a></p>
-    <div class="card"><h2>Compose email</h2><form method="post" action="{base}/preview">
+    <p><a href="{base}?kind=summary#compose-email">Compose current customer document</a> | <a href="{base}#compose-email">Free-text email</a></p>
+    <h2 id="communication-history">Communication history</h2>
+    {''.join(hist) or '<p>No customer communications recorded.</p>'}
+    <div class="card" id="compose-email" style="scroll-margin-top:16px"><h2>Compose email</h2><form method="post" action="{base}/preview">
     <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
     <input type="hidden" name="kind" value="{esc(kind)}"><input type="hidden" name="payment_id" value="{payment_id or ''}">
     <input type="hidden" name="source_hash" value="{esc(source_hash)}">
@@ -225,8 +227,7 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
     <label>Subject</label><input name="subject" required value="{esc(subject)}" maxlength="200">
     <label for="email-message">Message</label><textarea id="email-message" name="message" rows="18" style="display:block;width:100%;min-height:12em;resize:vertical;font-family:{esc(font_stack(preference(context,"email_font")))};font-size:11pt;line-height:1.45;padding:10px;border:1px solid #aeb8c4;border-radius:6px" maxlength="50000" required>{esc(message)}</textarea>
     <p>Attachments: none. Customer document content is included in the message.</p>
-    <button>Review email</button></form></div><h2>Communication history</h2>
-    {''.join(hist) or '<p>No customer communications recorded.</p>'}'''
+    <button>Review email</button></form></div>'''
     return _page(context,'Customer communications',body)
 
 

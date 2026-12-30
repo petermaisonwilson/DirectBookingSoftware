@@ -309,6 +309,10 @@ def main() -> None:
             assert decide_message(sent_ref,'send').status_code==303 and transport.call_count==1
             assert client.post('/setup/presentation',data=font_data,follow_redirects=False).status_code==303
             history_page=client.get(communications_url)
+            assert history_page.text.index('id="communication-history"') < history_page.text.index('id="compose-email"')
+            assert f'{communications_url}?kind=summary#compose-email' in history_page.text
+            assert f'{communications_url}#compose-email' in history_page.text
+            assert f'{communications_url}?resend={sent_ref}#compose-email' in history_page.text
             assert 'Test transport accepted' in history_page.text and 'Cancelled - not sent' in history_page.text
             assert sent_ref in history_page.text and 'Customer-approved example &lt;private markup&gt;' in history_page.text
             assert client.get(communications_url+'?resend='+sent_ref).status_code==200 and transport.call_count==1
