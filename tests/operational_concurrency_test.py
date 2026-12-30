@@ -1105,6 +1105,13 @@ class OperationalJourneyTests(unittest.TestCase):
         self.assertEqual(booking_financials(self.db,self.cid,bid),{'total':200,'paid':150,'outstanding':50})
         self.assertEqual(self.scalar('SELECT state FROM reservations WHERE id=:id',(rid,)),'CONFIRMED')
         replacement=self.scalar('SELECT replacement_payment_id FROM booking_payment_voids WHERE payment_id=:id',(pid,))
+        docs=f'/operations/reservations/{rid}/documents'
+        self.assertEqual(self.clients[0].get(docs,params={'kind':'payment','payment_id':pid}).status_code,404)
+        receipt=self.clients[0].get(docs,params={'kind':'payment','payment_id':replacement})
+        self.assertEqual(receipt.status_code,200)
+        self.assertIn('EUR 150.00',receipt.text)
+        self.assertNotIn('Wrong amount typed',receipt.text)
+
         with self.db.connect() as c:
             self.assertEqual(dict(execute_sql(c,'SELECT * FROM booking_payments WHERE id=:id',(pid,)).fetchone()),original)
         summary=self.clients[0].get(f'/operations/reservations/{rid}')
@@ -1309,6 +1316,11 @@ class OperationalJourneyTests(unittest.TestCase):
             elements = execute_sql(c, 'SELECT id,element_id,lead_name,arrival_date,departure_date FROM booking_elements '
                 'WHERE company_id=:tenant AND booking_id=:booking ORDER BY id', (self.cid, bid)).fetchall()
         self.assertEqual([element['lead_name'] for element in elements], ['Customer', 'Jones'])
+        document=self.clients[0].get(f'/operations/reservations/{reservation_id}/documents')
+        self.assertEqual(document.status_code,200)
+        for text in ('Pitch B','Jones','Customer','GBP 400.00','GBP 100.00','GBP 300.00'):
+            self.assertIn(text,document.text)
+
         self.assertEqual(self.scalar('SELECT COUNT(*) FROM bookings WHERE company_id=:tenant', (self.cid,)), 1)
         self.assertEqual(self.scalar('SELECT currency FROM bookings WHERE company_id=:tenant AND id=:booking', (self.cid, bid)), 'GBP')
         self.assertEqual(self.scalar('SELECT SUM(amount) FROM booking_payments WHERE company_id=:tenant AND booking_id=:booking', (self.cid, bid)), 100)

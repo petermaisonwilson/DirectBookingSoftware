@@ -1,0 +1,278 @@
+"""Explicit staff-approved customer communications with permanent reservation history.
+
+No lifecycle action, GET request or retry worker sends email. A compose POST
+creates an immutable preview; a separate authorised Send POST claims it once.
+Transport credentials are deployment configuration, never form or audit data.
+"""
+from datetime import datetime
+from email.message import EmailMessage
+from email.headerregistry import Address
+from hashlib import sha256
+import json
+import os
+import smtplib
+import ssl
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+from urllib.parse import quote
+
+from fastapi import HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
+
+from .app import esc, form_data, layout
+from .setup015_core import audit, context_for, require_csrf, working_company
+from .sql import execute_sql
+from .webv1_customer_documents import document_for, document_text
+
+EVENTS = ('COMMUNICATION_PREVIEW','COMMUNICATION_CANCELLED','COMMUNICATION_APPROVED','COMMUNICATION_RESULT')
+
+
+def _master(c,cid,rid):
+    row=execute_sql(c,'SELECT * FROM reservations WHERE company_id=:tenant AND id=:reservation',(cid,rid)).fetchone()
+    if row is None:
+        raise HTTPException(404,'Reservation not found')
+    return dict(row)
+
+
+def _events(c,cid,rid):
+    found=execute_sql(c,'SELECT event_type,actor,details_json,created_at FROM reservation_history '
+        'WHERE company_id=:tenant AND reservation_id=:reservation AND event_type IN '
+        "('COMMUNICATION_PREVIEW','COMMUNICATION_CANCELLED','COMMUNICATION_APPROVED','COMMUNICATION_RESULT') ORDER BY id",
+        (cid,rid)).fetchall()
+    return [dict(event_type=r['event_type'],actor=r['actor'],created_at=r['created_at'],
+                 **json.loads(r['details_json'])) for r in found]
+
+
+def _event(database,context,c,master,event,details):
+    source='booking' if master['booking_id'] else 'enquiry'
+    source_id=master[source+'_id']
+    if source_id is None:
+        raise HTTPException(409,'Reservation has no operational source')
+    audit(database,context,master['company_id'],event,source,source_id,after=details,connection=c)
+
+
+def _customer(c,master):
+    row=execute_sql(c,'SELECT first_name,last_name,email FROM customer_records WHERE company_id=:tenant AND id=:customer',
+                    (master['company_id'],master['customer_id'])).fetchone()
+    if row is None:
+        raise HTTPException(409,'Link a customer before composing a message')
+    return dict(row)
+
+
+def _address(value):
+    value=str(value or '').strip()
+    if len(value)>254 or '\r' in value or '\n' in value:
+        raise ValueError('Enter one valid email address')
+    try:
+        addr=Address(addr_spec=value)
+        if not addr.username or not addr.domain or '.' not in addr.domain:
+            raise ValueError()
+    except Exception:
+        raise ValueError('Enter one valid email address') from None
+    return addr.addr_spec
+
+
+def _checksum(doc):
+    return sha256(json.dumps(doc,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
+
+
+def delivery_config(cid):
+    """Deployment owns verified mail identities for each client independently."""
+    try:
+        value=json.loads(os.environ.get('DBS_SMTP_CONFIG_JSON','{}')).get(str(cid))
+        if not isinstance(value,dict):
+            return None
+        return dict(host=str(value['host']),port=int(value.get('port',465)),
+                    sender=_address(value['sender']),username=str(value['username']),password=str(value['password']))
+    except (ValueError,TypeError,KeyError,AttributeError):
+        return None
+
+
+def deliver(cid,details):
+    """Return a safe provider outcome; never claim confirmed inbox delivery."""
+    config=delivery_config(cid)
+    if not config:
+        return 'not_sent','No verified email service configured for this client.'
+    message=EmailMessage()
+    message['From']=config['sender'];message['To']=details['recipient']
+    message['Subject']=details['subject']
+    message['Message-ID']=f'<{details["reference"]}@{config["sender"].split("@")[-1]}>'
+    message.set_content(details['message'])
+    try:
+        with smtplib.SMTP_SSL(config['host'],config['port'],timeout=15,context=ssl.create_default_context()) as server:
+            server.login(config['username'],config['password'])
+            refused=server.send_message(message)
+            if refused:
+                return 'not_sent','Mail provider refused the recipient.'
+        return 'accepted','Accepted by the mail provider; inbox delivery is not guaranteed.'
+    except (smtplib.SMTPAuthenticationError,smtplib.SMTPRecipientsRefused,smtplib.SMTPSenderRefused):
+        return 'not_sent','Mail provider refused authentication, sender or recipient.'
+    except (OSError,smtplib.SMTPException):
+        return 'uncertain','Delivery is not confirmed. Check the provider before manually resending.'
+
+
+def _local(value):
+    try:
+        return datetime.fromisoformat(str(value)).astimezone(ZoneInfo('Europe/Paris')).strftime('%d/%m/%Y %H:%M:%S')
+    except ValueError:
+        return str(value)
+
+
+def _page(context,title,body,status=200):
+    return HTMLResponse(layout(title,body,context),status_code=status,headers={'Cache-Control':'no-store'})
+
+
+def _url(rid):
+    return f'/operations/reservations/{int(rid)}/communications'
+
+
+def _group(events):
+    grouped={}
+    for event in events:
+        details=event.get('after') or {}
+        ref=details.get('reference')
+        if ref:
+            grouped.setdefault(ref,[]).append(event)
+    return grouped
+
+
+def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',notice=''):
+    with database.reservation_write_transaction(cid) as c:
+        master=_master(c,cid,rid);customer=_customer(c,master)
+        history=_group(_events(c,cid,rid))
+        doc=document_for(c,cid,rid,kind=kind,payment_id=payment_id) if kind in ('summary','payment') else None
+        if kind not in ('free','summary','payment'):
+            raise HTTPException(404,'Message type not found')
+        source_hash=_checksum(doc) if doc else ''
+        subject=f'{doc["title"]} - {doc["reference"]}' if doc else ''
+        message=document_text(doc) if doc else ''
+        recipient=customer['email']
+        if resend:
+            earlier=history.get(resend)
+            if not earlier or earlier[0]['event_type']!='COMMUNICATION_PREVIEW':
+                raise HTTPException(404,'Communication not found')
+            previous=earlier[0]['after']
+            recipient=previous['recipient'];subject=previous['subject'];message=previous['message']
+            # Historic content may not represent today's reservation. Treat this
+            # as a new free-text message and visibly require fresh review.
+            kind='free';payment_id=None;source_hash=''
+            notice='Copied previous message. Review the content and current booking before sending.'
+    base=_url(rid)
+    config=delivery_config(cid)
+    hist=[]
+    for ref,events in reversed(list(history.items())):
+        first=events[0];details=first['after'];last=events[-1];result=last['after']
+        state={'COMMUNICATION_PREVIEW':'Preview only','COMMUNICATION_CANCELLED':'Cancelled - not sent',
+               'COMMUNICATION_APPROVED':'Approved - outcome unknown; check before resending',
+               'COMMUNICATION_RESULT':result.get('outcome','Unknown')}.get(last['event_type'],'Unknown')
+        trail=''.join(f'<li>{esc(_local(e["created_at"]))} | {esc(e["actor"])} | {esc(e["event_type"].replace("COMMUNICATION_","").title())} {esc((e["after"] or {}).get("result",""))}</li>' for e in events)
+        hist.append(f'<section class="card"><h3>{esc(details["subject"])} — {esc(state)}</h3>'
+            f'<p>Reference: {esc(ref)}<br>To: {esc(details["recipient"])}<br>Type: {esc(details["type"])}</p>'
+            f'<details><summary>Exact message and event history</summary><pre style="white-space:pre-wrap">{esc(details["message"])}</pre>'
+            f'<p>Attachments: none</p><ul>{trail}</ul></details>'
+            f'<p><a href="{base}?resend={quote(ref)}">Copy for new authorised send</a></p></section>')
+    body=f'''<h1>Customer communications</h1><p><a href="/operations/reservations/{rid}">Return to reservation</a></p>
+    <p>{esc(notice)}</p><p>{'Email provider configured.' if config else 'Email delivery is not configured for this client. No message can be sent.'}</p>
+    <p><a href="{base}?kind=summary">Compose current customer document</a> | <a href="{base}">Free-text email</a></p>
+    <div class="card"><h2>Compose email</h2><form method="post" action="{base}/preview">
+    <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
+    <input type="hidden" name="kind" value="{esc(kind)}"><input type="hidden" name="payment_id" value="{payment_id or ''}">
+    <input type="hidden" name="source_hash" value="{esc(source_hash)}">
+    <label>Recipient</label><input type="email" name="recipient" required value="{esc(recipient)}" maxlength="254">
+    <label>Subject</label><input name="subject" required value="{esc(subject)}" maxlength="200">
+    <label>Message</label><textarea name="message" rows="18" maxlength="50000" required>{esc(message)}</textarea>
+    <p>Attachments: none. Customer document content is included in the message.</p>
+    <button>Review email</button></form></div><h2>Communication history</h2>
+    {''.join(hist) or '<p>No customer communications recorded.</p>'}'''
+    return _page(context,'Customer communications',body)
+
+
+def _prepare(database,context,cid,rid,data):
+    try:
+        recipient=_address(data.get('recipient'))
+        subject=str(data.get('subject','')).strip()
+        message=str(data.get('message',''))
+        if not subject or len(subject)>200 or any(x in subject for x in ('\r','\n')):
+            raise ValueError('Enter a subject of up to 200 characters on one line')
+        if not message.strip() or len(message)>50000:
+            raise ValueError('Enter a message of up to 50,000 characters')
+        kind=data.get('kind','free')
+        if kind not in ('free','summary','payment'):
+            raise ValueError('Unknown message type')
+        pid=int(data['payment_id']) if kind=='payment' and data.get('payment_id') else None
+    except (ValueError,TypeError) as exc:
+        raise HTTPException(400,str(exc)) from None
+    with database.reservation_write_transaction(cid) as c:
+        master=_master(c,cid,rid)
+        doc=document_for(c,cid,rid,kind=kind,payment_id=pid) if kind!='free' else None
+        source_hash=_checksum(doc) if doc else ''
+        if doc and data.get('source_hash')!=source_hash:
+            raise HTTPException(409,'Reservation changed. Reopen composition to review current details.')
+        details=dict(reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
+                     type=doc['title'] if doc else 'Free-text email',kind=kind,payment_id=pid,
+                     source_hash=source_hash,attachments=[])
+        _event(database,context,c,master,'COMMUNICATION_PREVIEW',details)
+    return details
+
+
+def _approve(database,context,cid,rid,ref,decision):
+    if decision not in ('send','cancel'):
+        raise HTTPException(400,'Choose Send or Cancel')
+    with database.reservation_write_transaction(cid) as c:
+        master=_master(c,cid,rid);events=_group(_events(c,cid,rid)).get(ref)
+        if not events or events[0]['event_type']!='COMMUNICATION_PREVIEW':
+            raise HTTPException(404,'Message preview not found')
+        first=events[0];details=first['after']
+        if first['actor_user_id']!=context['user_id']:
+            raise HTTPException(403,'Only the staff member who prepared the preview can approve it')
+        if len(events)>1:
+            return 'This preview has already been resolved. No additional email sent.'
+        if decision=='cancel':
+            _event(database,context,c,master,'COMMUNICATION_CANCELLED',{'reference':ref})
+            return 'Cancelled. No email sent.'
+        if details['kind']!='free':
+            current=document_for(c,cid,rid,kind=details['kind'],payment_id=details['payment_id'])
+            if _checksum(current)!=details['source_hash']:
+                raise HTTPException(409,'Reservation changed. Prepare a new message before sending.')
+        # Persist an approval/claim before any external side effect. A duplicate
+        # POST, browser refresh or crash cannot trigger an automatic resend.
+        _event(database,context,c,master,'COMMUNICATION_APPROVED',{'reference':ref,'recipient':details['recipient']})
+    try:
+        outcome,label=deliver(cid,details)
+    except Exception:
+        outcome,label='uncertain','Delivery is not confirmed. Check the provider before manually resending.'
+    with database.reservation_write_transaction(cid) as c:
+        master=_master(c,cid,rid)
+        _event(database,context,c,master,'COMMUNICATION_RESULT',dict(reference=ref,outcome=outcome,result=label))
+    return label
+
+
+def register_customer_communication_routes(app):
+    database=app.state.database
+    path='/operations/reservations/{reservation_id:int}/communications'
+
+    @app.get(path,response_class=HTMLResponse)
+    def compose(reservation_id:int,request:Request,kind:str='free',payment_id:int|None=None,resend:str='',notice:str=''):
+        context=context_for(database,request)
+        return _compose(database,context,int(working_company(context)),reservation_id,kind,payment_id,resend,notice)
+
+    @app.post(path+'/preview',response_class=HTMLResponse)
+    async def preview(reservation_id:int,request:Request):
+        context=context_for(database,request);cid=int(working_company(context));data=await form_data(request)
+        require_csrf(context,data)
+        details=await run_in_threadpool(_prepare,database,context,cid,reservation_id,data)
+        base=_url(reservation_id)
+        return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">
+        <p><strong>To:</strong> {esc(details['recipient'])}<br><strong>Subject:</strong> {esc(details['subject'])}</p>
+        <pre style="white-space:pre-wrap">{esc(details['message'])}</pre><p>Attachments: none</p>
+        <form method="post" action="{base}/decision"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
+        <input type="hidden" name="reference" value="{esc(details['reference'])}">
+        <button name="decision" value="send">Send</button> <button class="secondary" name="decision" value="cancel">Cancel</button></form></div>''')
+
+    @app.post(path+'/decision')
+    async def decide(reservation_id:int,request:Request):
+        context=context_for(database,request);data=await form_data(request);require_csrf(context,data)
+        result=await run_in_threadpool(_approve,database,context,int(working_company(context)),reservation_id,
+                                      data.get('reference',''),data.get('decision',''))
+        return RedirectResponse(_url(reservation_id)+'?notice='+quote(result),303)

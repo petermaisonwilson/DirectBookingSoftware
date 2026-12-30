@@ -473,6 +473,7 @@ def register_booking_routes(app) -> None:
             else:
                 state = (f"Replacement for payment #{replacement_for[pid]}<br>" if pid in replacement_for else '')
                 state += f'<a href="/operations/reservations/{int(master["id"])}/payments/{pid}/correct">Void / Correct</a>'
+                state += f' | <a href="/operations/reservations/{int(master["id"])}/documents?kind=payment&amp;payment_id={pid}">Payment acknowledgement</a> | <a href="/operations/reservations/{int(master["id"])}/communications?kind=payment&amp;payment_id={pid}">Compose receipt email</a>'
             payment_parts.append(f'<tr><td>{_fmt_day(p["payment_date"])}</td><td>{_money(p["amount"])}</td><td>{esc(p["method"] or "—")}</td><td>{esc(p["reference"] or "—")}</td><td>{esc(p["notes"] or "—")}</td><td>{state}</td></tr>')
         payment_rows = ''.join(payment_parts) or '<tr><td colspan="6" class="muted">No payments recorded.</td></tr>'
         hist = _history(database, cid, booking_id)
@@ -544,6 +545,7 @@ def register_booking_routes(app) -> None:
         body = f'''<h1>Booking {esc(b['reference'])}</h1><p><a href="/operations/bookings">← Bookings</a> &nbsp; <a href="/availability/calendar-v2?start={esc(b['arrival_date'])}">Return to Master Calendar</a></p>{notice}
         <div class="grid"><div class="card"><h2>Customer</h2><p><strong>{esc((str(b['first_name'] or '')+' '+str(b['last_name'] or '')).strip() or 'Customer')}</strong><br>{esc(b['email'] or '—')}<br>{esc(b['phone'] or '—')}</p></div>
         <div class="card"><h2>Stay</h2><p><strong>Arrival:</strong> {_fmt_day(shown_booking_arrival)}<br><strong>Departure:</strong> {_fmt_day(shown_booking_end)}<br><strong>Total:</strong> {_money(b['total_amount'])}<br><strong>Paid:</strong> {_money(paid)}<br><strong>Outstanding:</strong> {_money(balance)}</p></div></div>
+        <p><a class="button secondary" href="{booking_path(database,cid,booking_id)}/documents">Customer document</a> <a class="button secondary" href="{booking_path(database,cid,booking_id)}/communications">Customer communications</a></p>
         <div class="card"><h2>Booking Status</h2><p><strong>{esc(b['workflow_name'] or b['status'])}</strong></p><p class="muted">Status is controlled automatically by DBS from the booking lifecycle and account balance.</p></div>
         {cancellation_panel}
         {refund_panel}

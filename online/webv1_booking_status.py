@@ -174,7 +174,7 @@ def _page(database, context, message: str = '', edit: int = 0) -> str:
         <div><label>Automatic expiry (minutes)</label><input type="number" min="1" name="expiry_minutes" value="{esc(expiry)}" placeholder="blank = no automatic expiry"></div>
       </div>
       <p><label><input type="checkbox" name="blocks_availability" value="1" {checked}> Blocks availability</label></p>
-      <p class="muted">Future email automation will attach to these statuses; its configuration is reserved now but no emails are sent by this build.</p>
+      <p class="muted">Customer communications require explicit staff approval. Status changes never send emails automatically.</p>
       <p><button>Save Status</button>{' <a class="button secondary" href="/setup/booking-statuses">Cancel edit</a>' if current else ''}</p>
     </form></div>'''
     body += '<div class="card"><table><thead><tr><th>Order</th><th>Status</th><th>Colour</th><th>System meaning</th><th>Blocks</th><th>Expiry</th><th>Status</th><th></th></tr></thead><tbody>'

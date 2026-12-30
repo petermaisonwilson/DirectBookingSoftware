@@ -119,6 +119,12 @@ def main() -> None:
         holding_report=client.get('/operations/enquiries?status=holding')
         assert holding_report.status_code==200 and f'#{enquiry_id}' in holding_report.text and 'Holding' in holding_report.text
         reservation_id = reservation_id_for(db, cid, enquiry_id=enquiry_id)
+        document_url = f'/operations/reservations/{reservation_id}/documents'
+        enquiry_document = client.get(document_url)
+        assert enquiry_document.status_code == 200 and 'Enquiry summary' in enquiry_document.text
+        assert 'not a confirmed booking' in enquiry_document.text
+        assert TestClient(app).get(document_url).status_code == 401
+        assert client.get('/operations/reservations/999999999/documents').status_code == 404
         first = client.post(f'/operations/enquiries/{enquiry_id}/convert', data={'csrf': csrf, 'workflow_status_id': str(confirmed_id)}, follow_redirects=False)
         assert first.status_code == 303 and f'/operations/reservations/{reservation_id}/confirm' in first.headers['location']
         with db.connect() as c:
@@ -235,6 +241,58 @@ def main() -> None:
         assert 'Edit / Recalculate Elements' in page.text
         assert '/amend-preview' not in page.text
 
+        confirmation = client.get(document_url)
+        assert confirmation.status_code == 200 and 'Booking confirmation' in confirmation.text
+        assert 'EUR 380.00' in confirmation.text and 'EUR 150.00' in confirmation.text and 'EUR 230.00' in confirmation.text
+        assert '10/06/2035' in confirmation.text and '13/06/2035' in confirmation.text
+        assert 'Motorhome U8 Tons' in confirmation.text and 'Deposit above minimum' not in confirmation.text
+        assert confirmation.headers.get('cache-control') == 'no-store'
+        with db.connect() as c:
+            receipt_id = execute_sql(c,'SELECT id FROM booking_payments WHERE company_id=:tenant AND reservation_id=:reservation',(cid,reservation_id)).fetchone()['id']
+        receipt = client.get(document_url,params={'kind':'payment','payment_id':receipt_id})
+        assert receipt.status_code == 200 and 'Payment acknowledgement' in receipt.text and 'DEP-1' in receipt.text
+        assert 'Deposit above minimum' not in receipt.text
+        assert client.get(document_url,params={'kind':'payment','payment_id':99999999}).status_code == 404
+        other=TestClient(app); login(other,'operator@riverside.test','Operator013!')
+        assert other.get(document_url).status_code==404
+        outsider=TestClient(app); login(outsider,'customer@forestview.test','Customer013!')
+        assert outsider.get(document_url).status_code==403
+        communications_url=f'/operations/reservations/{reservation_id}/communications'
+        assert other.get(communications_url).status_code==404
+        assert outsider.get(communications_url).status_code==403
+        from unittest.mock import patch
+        def preview_message(kind='free',source_hash=''):
+            response=client.post(communications_url+'/preview',data={'csrf':csrf,'kind':kind,
+                'source_hash':source_hash,'recipient':'customer@example.test','subject':'Your booking',
+                'message':'Customer-approved example <private markup>'})
+            assert response.status_code==200,response.text
+            assert 'Customer-approved example &lt;private markup&gt;' in response.text
+            return re.search(r'name="reference" value="([a-f0-9]+)"',response.text).group(1)
+        def decide_message(ref,decision):
+            return client.post(communications_url+'/decision',data={'csrf':csrf,'reference':ref,'decision':decision},follow_redirects=False)
+        with patch('online.webv1_customer_communications.deliver',return_value=('accepted','Test transport accepted')) as transport:
+            assert client.get(communications_url+'?kind=summary').status_code==200
+            cancelled_ref=preview_message()
+            assert transport.call_count==0
+            assert decide_message(cancelled_ref,'cancel').status_code==303
+            assert decide_message(cancelled_ref,'send').status_code==303 and transport.call_count==0
+            sent_ref=preview_message()
+            assert client.post(communications_url+'/decision',data={'csrf':'invalid','reference':sent_ref,'decision':'send'}).status_code==403
+            assert decide_message(sent_ref,'send').status_code==303 and transport.call_count==1
+            assert decide_message(sent_ref,'send').status_code==303 and transport.call_count==1
+            history_page=client.get(communications_url)
+            assert 'Test transport accepted' in history_page.text and 'Cancelled - not sent' in history_page.text
+            assert sent_ref in history_page.text and 'Customer-approved example &lt;private markup&gt;' in history_page.text
+            assert client.get(communications_url+'?resend='+sent_ref).status_code==200 and transport.call_count==1
+            composed=client.get(communications_url+'?kind=summary')
+            stamp=re.search(r'name="source_hash" value="([a-f0-9]+)"',composed.text).group(1)
+            stale_ref=preview_message('summary',stamp)
+        with patch.dict(__import__('os').environ,{'DBS_SMTP_CONFIG_JSON':'{}'}):
+            unsent_ref=preview_message()
+            assert decide_message(unsent_ref,'send').status_code==303
+            assert 'No verified email service configured' in client.get(communications_url).text
+
+
         # TEST DATA ONLY: pay the remaining balance using the normal route. Renaming
         # the visible statuses above must not stop DBS selecting the correct state.
         paid_off = client.post(f'/operations/bookings/{booking_id}/payments', data={
@@ -242,6 +300,9 @@ def main() -> None:
             'payment_method_id': str(cash_id), 'reference': 'BAL-1', 'notes': 'Balance'
         }, follow_redirects=False)
         assert paid_off.status_code == 303
+        with patch('online.webv1_customer_communications.deliver') as transport:
+            assert decide_message(stale_ref,'send').status_code==409 and transport.call_count==0
+
         with db.connect() as c:
             paid_status = execute_sql(c, 'SELECT s.name,s.system_code FROM bookings b\n                JOIN booking_status_definitions s ON s.id=b.workflow_status_id AND s.company_id=b.company_id\n                WHERE b.id=:q86_0 AND b.company_id=:q86_1', (booking_id, cid)).fetchone()
             assert paid_status['name'] == 'Settled' and paid_status['system_code'] == 'BALANCE_PAID'
@@ -283,6 +344,12 @@ def main() -> None:
         assert original['original_arrival_date']=='2035-06-10' and original['original_departure_date']=='2035-06-13' and float(original['original_total_amount'])==300.0
         amended_page=client.get(f'/operations/bookings/{booking_id}')
         assert 'Manual discount:</strong> −€20.00' in amended_page.text
+        revised_document = client.get(document_url)
+        assert revised_document.status_code == 200 and 'Revised booking confirmation' in revised_document.text
+        assert '17/06/2035' in revised_document.text and 'Manual discount' not in revised_document.text
+        assert f'EUR {float(amended["total_amount"]):.2f}' in revised_document.text
+        assert f'EUR {float(amended["total_amount"])-380:.2f}' in revised_document.text
+
         rid = reservation_id_for(db,cid,booking_id=booking_id)
         with db.connect() as c:
             allocation_id = execute_sql(c,'SELECT id FROM reservation_elements WHERE company_id=:tenant AND reservation_id=:reservation AND booking_element_id=:element',(cid,rid,beid)).fetchone()['id']
@@ -359,6 +426,11 @@ def main() -> None:
         cancelled_page=client.get(f'/operations/bookings/{booking_id}')
         assert cancelled_page.status_code==200 and 'Cancelled — permanent' in cancelled_page.text
         assert 'Review Cancellation' not in cancelled_page.text
+        cancellation_document = client.get(document_url)
+        assert cancellation_document.status_code == 200 and 'Booking cancellation' in cancellation_document.text
+        assert 'Refund recorded as completed' in cancellation_document.text and 'Non-refundable payment retained' not in cancellation_document.text
+        assert 'Outstanding balance' not in cancellation_document.text
+
         assert reference in client.get('/operations/bookings').text
         duplicate=client.post(f'/operations/bookings/{booking_id}/cancel',data={
             'csrf':csrf,'reason':'Second cancellation','refund_decision':'no_refund',
