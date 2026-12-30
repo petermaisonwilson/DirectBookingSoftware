@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -173,7 +174,7 @@ def main():
             crt=Path(temp)/'loopback.crt'
             key=Path(temp)/'loopback.key'
             generated=subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes',
-                '-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1',
+                '-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1,DNS:smtp.example.test',
                 '-addext','basicConstraints=critical,CA:TRUE','-keyout',str(key),'-out',str(crt)],
                 capture_output=True,text=True)
             assert generated.returncode==0,generated.stderr
@@ -248,6 +249,36 @@ def main():
                 ref=preview()
                 decide(ref)
                 result(ref,'not_sent',None)
+
+            # Exercise the actual persisted Setup credential path through TLS.
+            # Only the test's socket destination is redirected to the sink;
+            # SMTP, certificate hostname verification, authentication and DATA
+            # are real. Private-address rejection is separately tested.
+            from cryptography.fernet import Fernet
+            from online.webv1_smtp_settings import PATH
+            from online.smtp_settings import saved_settings
+            with smtp_sink(tls,'implicit') as sink:
+                with patch.dict(os.environ,DBS_SMTP_CONFIG_JSON='{}',DBS_SMTP_ENCRYPTION_KEY=Fernet.generate_key().decode(),SSL_CERT_FILE=str(crt)), patch(
+                    'online.smtp_settings._public_socket',side_effect=lambda host,port,timeout,source_address:socket.create_connection(('127.0.0.1',sink.server_address[1]),timeout)):
+                    settings=dict(csrf=csrf,client_id=str(cid),revision='',host='smtp.example.test',port='465',tls_mode='implicit',
+                                  sender=sender,username='loopback-user',password='loopback-password')
+                    saved=client.post(PATH,data=settings,follow_redirects=False)
+                    assert saved.status_code==303,saved.text
+                    with fixture.db.connect() as c:
+                        row=saved_settings(c,cid)
+                    action=dict(csrf=csrf,client_id=str(cid),revision=row['revision'],nonce='a'*32)
+                    assert client.post(PATH+'/test-connection',data=action,follow_redirects=False).status_code==303
+                    assert sink.authenticated==1 and not sink.accepted
+                    action.update(nonce='b'*32,recipient=recipient,confirm='yes')
+                    assert client.post(PATH+'/send-test',data=action,follow_redirects=False).status_code==303
+                    assert len(sink.accepted)==1 and sink.accepted[0]['Subject']=='DBS SMTP test'
+                    assert delivery_config(cid,fixture.db) is None
+                    settings.update(revision=row['revision'],enabled='1',password='')
+                    assert client.post(PATH,data=settings,follow_redirects=False).status_code==303
+                    ref=preview()
+                    decide(ref)
+                    result(ref,'accepted')
+                    assert len(sink.accepted)==2 and sink.accepted[-1]['Message-ID']==f'<{ref}@example.test>'
         print('Real isolated SMTP TLS, STARTTLS, approval, rejection, uncertain outcome, sender audit and duplicate protection passed:',fixture.db.dialect_name)
     finally:
         fixture.tearDown()

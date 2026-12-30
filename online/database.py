@@ -29,6 +29,19 @@ CREATE TABLE IF NOT EXISTS companies (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS company_smtp_settings (
+    company_id INTEGER PRIMARY KEY REFERENCES companies(id),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    tls_mode TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password_ciphertext TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+    revision TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     company_id INTEGER,
@@ -208,7 +221,7 @@ class OnlineDatabase:
                         connection.execute(f"ALTER TABLE companies ADD COLUMN {font_column} TEXT NOT NULL DEFAULT 'Arial'")
         else:
             assert self.engine is not None
-            required = {"companies", "users", "sessions", "audit_log"}
+            required = {"companies", "users", "sessions", "audit_log", "company_smtp_settings"}
             present = set(inspect(self.engine).get_table_names())
             missing = required - present
             if missing:

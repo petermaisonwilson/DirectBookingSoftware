@@ -138,9 +138,24 @@ class RecoveryTests(OperationalJourneyTests):
             self.assertNotIn('system_font',{col['name'] for col in inspect(engine).get_columns('companies')})
             with engine.connect() as c:
                 self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),prior)
-            command.upgrade(config,'head')
-            command.upgrade(config,'head')
+            command.upgrade(config,'0016_font_preferences')
+            original_create=op.create_table
+            def fail_smtp(name,*args,**kwargs):
+                result=original_create(name,*args,**kwargs)
+                if name=='company_smtp_settings':
+                    raise RuntimeError('Injected failure after SMTP table DDL')
+                return result
+            with patch.object(op,'create_table',side_effect=fail_smtp):
+                with self.assertRaisesRegex(RuntimeError,'Injected failure'):
+                    command.upgrade(config,'head')
+            self.assertNotIn('company_smtp_settings',inspect(engine).get_table_names())
             with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0016_font_preferences')
+            command.upgrade(config,'head')
+            command.upgrade(config,'head')
+            self.assertIn('company_smtp_settings',inspect(engine).get_table_names())
+            with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT COUNT(*) FROM company_smtp_settings')).scalar_one(),0)
                 row=c.execute(text('SELECT name,contact_email,system_font,email_font FROM companies WHERE id=10')).one()
                 self.assertEqual(tuple(row),('Existing client','existing@example.test','Arial','Arial'))
                 self.assertEqual(c.execute(text('SELECT year FROM setup_years WHERE company_id=10')).scalar_one(),2038)
@@ -162,6 +177,15 @@ class RecoveryTests(OperationalJourneyTests):
         fonts = self.clients[0].post('/setup/presentation',data={
             'csrf':self.csrf(),'system_font':'Georgia','email_font':'Verdana'},follow_redirects=False)
         self.assertEqual(fonts.status_code,303,fonts.text)
+        from cryptography.fernet import Fernet
+        from online.webv1_customer_communications import delivery_config
+        key=Fernet.generate_key().decode()
+        with patch.dict(os.environ,DBS_SMTP_ENCRYPTION_KEY=key):
+            smtp=self.clients[0].post('/setup/email-configuration',data={
+                'csrf':self.csrf(),'client_id':str(self.cid),'revision':'','host':'smtp.example.test',
+                'port':'465','tls_mode':'implicit','sender':'sender@example.test','username':'test-user',
+                'password':'backup-test-only','enabled':'1'},follow_redirects=False)
+            self.assertEqual(smtp.status_code,303,smtp.text)
         before = self.snapshot()
         if self.db.dialect_name == 'postgresql':
             with self.db.connect() as c:
@@ -205,6 +229,8 @@ class RecoveryTests(OperationalJourneyTests):
         register_web_v1(restarted)
         self.assertEqual(restarted.state.database.dialect_name, self.db.dialect_name)
         self.assertIn('font-family: Georgia, Times, serif',self.clients[0].get('/setup').text)
+        with patch.dict(os.environ,DBS_SMTP_ENCRYPTION_KEY=key):
+            self.assertEqual(delivery_config(self.cid,restarted.state.database)['password'],'backup-test-only')
         self.new_element('After restore: sequence continuity')
         rid = int(self.scalar('SELECT id FROM reservations WHERE company_id=:tenant', (self.cid,)))
         response = self.clients[0].post(f'/operations/reservations/{rid}/refunds', data={

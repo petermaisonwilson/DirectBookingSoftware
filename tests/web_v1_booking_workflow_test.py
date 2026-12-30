@@ -508,3 +508,6 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+    if sys.platform=='win32':
+        from smtp_setup_test import main as smtp_setup_main
+        smtp_setup_main()

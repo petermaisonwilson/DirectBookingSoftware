@@ -205,3 +205,5 @@ def register_web_v1(app) -> None:
     register_customer_communication_routes(app)
     from .webv1_presentation_settings import register_presentation_settings
     register_presentation_settings(app)
+    from .webv1_smtp_settings import register_smtp_settings
+    register_smtp_settings(app)

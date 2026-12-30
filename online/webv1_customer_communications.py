@@ -2,11 +2,10 @@
 
 No lifecycle action, GET request or retry worker sends email. A compose POST
 creates an immutable preview; a separate authorised Send POST claims it once.
-Transport credentials are deployment configuration, never form or audit data.
+Transport credentials are encrypted and never returned to the browser or audit data.
 """
 from datetime import datetime
 from email.message import EmailMessage
-from email.headerregistry import Address
 from hashlib import sha256
 import json
 import os
@@ -24,6 +23,8 @@ from .app import esc, form_data, layout
 from .font_preferences import DEFAULT_FONT, font_stack, preference
 from .setup015_core import audit, context_for, require_csrf, working_company
 from .sql import execute_sql
+from .smtp_settings import email_address as _address, saved_settings, public_config, open_authenticated, close_smtp
+from .smtp_secrets import SecretUnavailable
 from .webv1_customer_documents import document_for, document_text
 
 EVENTS = ('COMMUNICATION_PREVIEW','COMMUNICATION_CANCELLED','COMMUNICATION_APPROVED','COMMUNICATION_RESULT')
@@ -61,25 +62,24 @@ def _customer(c,master):
     return dict(row)
 
 
-def _address(value):
-    value=str(value or '').strip()
-    if len(value)>254 or '\r' in value or '\n' in value:
-        raise ValueError('Enter one valid email address')
-    try:
-        addr=Address(addr_spec=value)
-        if not addr.username or not addr.domain or '.' not in addr.domain:
-            raise ValueError()
-    except Exception:
-        raise ValueError('Enter one valid email address') from None
-    return addr.addr_spec
-
-
 def _checksum(doc):
     return sha256(json.dumps(doc,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
 
 
-def delivery_config(cid):
-    """Deployment owns verified mail identities for each client independently."""
+def delivery_config(cid,database=None,connection=None):
+    """Saved settings take precedence; a disabled or unreadable row fails closed."""
+    if database is not None:
+        if connection is None:
+            with database.connect() as c:
+                return delivery_config(cid,database,c)
+        row=saved_settings(connection,cid)
+        if row is not None:
+            try:
+                return public_config(database,cid,row)
+            except (SecretUnavailable,ValueError):
+                return None
+    # Existing deployment-only configurations remain supported when no saved
+    # row exists. Never fall back after the client has chosen to disable it.
     try:
         value=json.loads(os.environ.get('DBS_SMTP_CONFIG_JSON','{}')).get(str(cid))
         if not isinstance(value,dict):
@@ -133,15 +133,7 @@ def deliver(cid,details,*,config=_CONFIG_UNSET):
     server=None
     transmitting=False
     try:
-        tls=ssl.create_default_context()
-        if config.get('tls_mode','implicit')=='starttls':
-            server=smtplib.SMTP(config['host'],config['port'],timeout=15)
-            server.ehlo()
-            server.starttls(context=tls)
-            server.ehlo()
-        else:
-            server=smtplib.SMTP_SSL(config['host'],config['port'],timeout=15,context=tls)
-        server.login(config['username'],config['password'])
+        server=open_authenticated(config)
         transmitting=True
         refused=server.send_message(message)
         if refused:
@@ -154,15 +146,7 @@ def deliver(cid,details,*,config=_CONFIG_UNSET):
             return 'not_sent','Could not establish an authenticated TLS connection. No message submitted.'
         return 'uncertain','Delivery is not confirmed. Check the provider before manually resending.'
     finally:
-        if server is not None:
-            # A failed QUIT cannot undo a successful DATA response. Always
-            # close, without replacing the definitive SMTP outcome.
-            try:
-                server.quit()
-            except (OSError,smtplib.SMTPException):
-                pass
-            finally:
-                server.close()
+        close_smtp(server)
 
 
 def _local(value):
@@ -212,7 +196,7 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
             kind='free';payment_id=None;source_hash=''
             notice='Copied previous message. Review the content and current booking before sending.'
     base=_url(rid)
-    config=delivery_config(cid)
+    config=delivery_config(cid,database)
     hist=[]
     for ref,events in reversed(list(history.items())):
         first=events[0];details=first['after'];last=events[-1];result=last['after']
@@ -267,8 +251,8 @@ def _prepare(database,context,cid,rid,data):
         source_hash=_checksum(doc) if doc else ''
         if doc and data.get('source_hash')!=source_hash:
             raise HTTPException(409,'Reservation changed. Reopen composition to review current details.')
-        config=delivery_config(cid)
-        details=dict(sender=config['sender'] if config else None,reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
+        config=delivery_config(cid,database,c)
+        details=dict(config_revision=config.get('revision') if config else None,sender=config['sender'] if config else None,reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
                      type=doc['title'] if doc else 'Free-text email',kind=kind,payment_id=pid,
                      source_hash=source_hash,attachments=[],email_font=preference(context,"email_font"))
         _event(database,context,c,master,'COMMUNICATION_PREVIEW',details)
@@ -294,10 +278,10 @@ def _approve(database,context,cid,rid,ref,decision):
             current=document_for(c,cid,rid,kind=details['kind'],payment_id=details['payment_id'])
             if _checksum(current)!=details['source_hash']:
                 raise HTTPException(409,'Reservation changed. Prepare a new message before sending.')
-        config=delivery_config(cid)
+        config=delivery_config(cid,database,c)
         sender=config['sender'] if config else None
-        if sender!=details.get('sender'):
-            raise HTTPException(409,'Configured sender changed. Prepare a new message before sending.')
+        if sender!=details.get('sender') or (config.get('revision') if config else None)!=details.get('config_revision'):
+            raise HTTPException(409,'Configured email settings changed. Prepare a new message before sending.')
         message_id=_message_id(details,sender) if sender else None
         # Persist an approval/claim before any external side effect. A duplicate
         # POST, browser refresh or crash cannot trigger an automatic resend.

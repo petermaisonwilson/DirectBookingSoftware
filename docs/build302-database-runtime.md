@@ -125,11 +125,32 @@ GitHub administrative setting; workflow failure alone does not prevent a user
 with write permission from bypassing review or merging manually.
 
 
-## Customer email delivery (deployment configuration)
+## Customer email delivery (client Setup and deployment configuration)
 
-Email delivery is disabled by default. Each client needs an independent approved
-SMTP identity configured in the process environment as `DBS_SMTP_CONFIG_JSON`.
-The object is keyed by the actual numeric company ID (as a string); missing or
+Email delivery is disabled by default. Each client can save its own SMTP
+identity through Setup > Email Configuration. A Supervisor must explicitly enter
+that client's Support Mode. Passwords are tenant-bound and encrypted at rest;
+never returned to the browser or written into audit records. A blank password
+keeps the existing secret only when the connection identity is unchanged.
+Both Test Connection and Send Test Email use the saved settings while customer
+delivery is disabled. Save and enable only after controlled inbox receipt.
+The test-send action explicitly requires an authorised test recipient; it carries
+no customer data and is audited with a unique reference.
+
+On local non-production Windows SQLite, DBS uses Windows DPAPI under the
+current Windows account (no plaintext encryption-key file). Restoring the DB
+on a different user or machine requires re-entering the SMTP password. For
+hosted or other environments provision a stable, externally stored Fernet key
+as `DBS_SMTP_ENCRYPTION_KEY` before using SMTP Setup. Back up the key separately
+from database backups; losing it disables saved credentials until re-entered.
+Do not rotate it without a deliberate credential re-provisioning procedure.
+Production requires the usual protected HTTPS service; never expose setup
+through unencrypted HTTP outside the local machine.
+
+For any client with saved settings, those settings take precedence and disabled
+or unreadable credentials fail closed. For clients without a saved row the
+previous deployment-managed `DBS_SMTP_CONFIG_JSON` is still supported.
+The optional legacy environment object is keyed by the actual numeric company ID (as a string); missing or
 invalid configuration never falls back to another client. Provision these
 credentials through the selected host's secret management, not via Git,
 customer records, a Setup form, a shared screenshot or an audit record.
