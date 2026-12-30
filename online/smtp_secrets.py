@@ -73,9 +73,9 @@ def encrypt_password(database,cid,password):
 def decrypt_password(database,cid,ciphertext):
     try:
         if ciphertext.startswith('fernet:'):
-            clear=_fernet().decrypt(ciphertext[8:].encode('ascii'))
+            clear=_fernet().decrypt(ciphertext.removeprefix('fernet:').encode('ascii'))
         elif ciphertext.startswith('dpapi:') and _local_windows(database):
-            clear=_dpapi(base64.b64decode(ciphertext[6:],validate=True),_purpose(cid),True)
+            clear=_dpapi(base64.b64decode(ciphertext.removeprefix('dpapi:'),validate=True),_purpose(cid),True)
         else:
             raise SecretUnavailable('SMTP credential cannot be decrypted in this environment.')
         prefix=_purpose(cid)
