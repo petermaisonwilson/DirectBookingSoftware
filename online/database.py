@@ -55,6 +55,11 @@ CREATE TABLE IF NOT EXISTS email_templates (
     PRIMARY KEY(company_id,id)
 );
 
+CREATE TABLE IF NOT EXISTS company_email_automation (
+    company_id INTEGER PRIMARY KEY REFERENCES companies(id),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1))
+);
+
 CREATE TABLE IF NOT EXISTS email_automation_rules (
     company_id INTEGER NOT NULL,
     template_id TEXT NOT NULL,
@@ -257,7 +262,7 @@ class OnlineDatabase:
                         connection.execute(f"ALTER TABLE companies ADD COLUMN {font_column} TEXT NOT NULL DEFAULT 'Arial'")
         else:
             assert self.engine is not None
-            required = {"companies", "users", "sessions", "audit_log", "company_smtp_settings", "email_templates", "email_automation_rules", "email_automation_dispatches"}
+            required = {"companies", "users", "sessions", "audit_log", "company_smtp_settings", "email_templates", "email_automation_rules", "email_automation_dispatches", "company_email_automation"}
             present = set(inspect(self.engine).get_table_names())
             missing = required - present
             if missing:
