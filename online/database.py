@@ -55,6 +55,29 @@ CREATE TABLE IF NOT EXISTS email_templates (
     PRIMARY KEY(company_id,id)
 );
 
+CREATE TABLE IF NOT EXISTS email_automation_rules (
+    company_id INTEGER NOT NULL,
+    template_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+    settings_json TEXT NOT NULL,
+    activated_at TEXT NOT NULL,
+    event_watermark INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(company_id,template_id),
+    FOREIGN KEY(company_id,template_id) REFERENCES email_templates(company_id,id)
+);
+CREATE TABLE IF NOT EXISTS email_automation_dispatches (
+    company_id INTEGER NOT NULL,
+    template_id TEXT NOT NULL,
+    reservation_id INTEGER NOT NULL,
+    occurrence_key TEXT NOT NULL,
+    reference TEXT,
+    outcome TEXT NOT NULL,
+    result TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    PRIMARY KEY(company_id,template_id,reservation_id,occurrence_key),
+    FOREIGN KEY(company_id,template_id) REFERENCES email_templates(company_id,id)
+);
+
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     company_id INTEGER,
@@ -234,7 +257,7 @@ class OnlineDatabase:
                         connection.execute(f"ALTER TABLE companies ADD COLUMN {font_column} TEXT NOT NULL DEFAULT 'Arial'")
         else:
             assert self.engine is not None
-            required = {"companies", "users", "sessions", "audit_log", "company_smtp_settings", "email_templates"}
+            required = {"companies", "users", "sessions", "audit_log", "company_smtp_settings", "email_templates", "email_automation_rules", "email_automation_dispatches"}
             present = set(inspect(self.engine).get_table_names())
             missing = required - present
             if missing:

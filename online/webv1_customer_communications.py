@@ -217,12 +217,13 @@ def communication_summary(rid,ref,events):
     related=details.get('resend_of')
     copies=details.get('copy_recipients',[])
     copy_line=f'<br>Blind copies: {esc(", ".join(copies))}' if copies else ''
+    mode_line=(f'<br>Automatic — {esc(details.get("automation_trigger",""))} | Scheduled: {esc(_local(details.get("scheduled_at","")))}' if details.get('send_mode')=='automatic' else '<br>Manual sending')
     relation=(f'<br>Resend of: <a href="{_url(rid)}/original/{quote(str(related),safe="")}">{esc(related)}</a>'
               if related else '')
     return (f'<strong>{esc(details.get("subject",""))}</strong> — {esc(_communication_status(events))}<br>'
             f'{esc(details.get("type","Email"))} | From: {esc(sender)} | To: {esc(details.get("recipient",""))}<br>'
             f'{"Mail provider result" if result else "Approved" if approval else "Prepared or cancelled"}: {esc(_local(latest["created_at"]))} | {esc(latest["actor"])}'
-            f'{f"<br>{esc(reason)}" if reason else ""}{copy_line}{relation}<br>{_communication_links(rid,ref)}')
+            f'{f"<br>{esc(reason)}" if reason else ""}{copy_line}{mode_line}{relation}<br>{_communication_links(rid,ref)}')
 
 
 def _original(database,context,cid,rid,ref,print_view=False):

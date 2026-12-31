@@ -210,3 +210,6 @@ def register_web_v1(app) -> None:
 
     from .webv1_email_templates import register_email_templates
     register_email_templates(app)
+
+    from .email_automation import register_automation_worker
+    register_automation_worker(app)

@@ -163,8 +163,22 @@ class RecoveryTests(OperationalJourneyTests):
             self.assertNotIn('email_templates',inspect(engine).get_table_names())
             with engine.connect() as c:
                 self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0017_company_smtp')
+            command.upgrade(config,'0018_email_templates')
+            def fail_automation(name,*args,**kwargs):
+                result=original_create(name,*args,**kwargs)
+                if name=='email_automation_dispatches':
+                    raise RuntimeError('Injected failure after automation DDL')
+                return result
+            with patch.object(op,'create_table',side_effect=fail_automation):
+                with self.assertRaisesRegex(RuntimeError,'Injected failure'):
+                    command.upgrade(config,'head')
+            self.assertNotIn('email_automation_rules',inspect(engine).get_table_names())
+            self.assertNotIn('email_automation_dispatches',inspect(engine).get_table_names())
+            with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0018_email_templates')
             command.upgrade(config,'head')
             command.upgrade(config,'head')
+            self.assertIn('email_automation_dispatches',inspect(engine).get_table_names())
             self.assertIn('email_templates',inspect(engine).get_table_names())
             self.assertIn('company_smtp_settings',inspect(engine).get_table_names())
             with engine.connect() as c:

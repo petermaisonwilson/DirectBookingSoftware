@@ -26,6 +26,7 @@ SCENARIOS = (
     'web_v1_booking_workflow_test.py',
     'smtp_delivery_acceptance_test.py',
     'smtp_setup_test.py',
+    'email_automation_acceptance_test.py',
     'operational_concurrency_test.py',
     'reservation_edit_performance_test.py',
 )

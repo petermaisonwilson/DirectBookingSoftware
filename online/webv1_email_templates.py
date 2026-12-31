@@ -14,6 +14,7 @@ from .smtp_settings import email_address
 from .sql import execute_sql
 from .webv1_customer_documents import document_for, document_text, cash
 from .webv1_operational_reservations import reservation_financials
+from .email_automation_rules import read_rule,parse_rule,save_rule,controls,TRIGGERS
 
 PATH='/setup/email-templates'
 FIELDS={
@@ -109,8 +110,8 @@ def _data(c,cid,rid,pid,names):
     return values
 
 
-def render_template(c,cid,rid,tid,pid=None):
-    row=get_template(c,cid,tid)
+def render_template(c,cid,rid,tid,pid=None,*,automatic=False):
+    row=get_template(c,cid,tid,active_only=not automatic)
     names=tokens(row['subject'],True)|tokens(row['body'])
     values=_data(c,cid,rid,pid,names)
     if any(values.get(n) in (None,'') for n in names):
@@ -137,9 +138,13 @@ def register_email_templates(app):
         with db.connect() as c:
             rows=template_rows(c,cid,True)
             row=get_template(c,cid,edit,False) if edit else {}
-        links=''.join(f'<tr><td>{esc(r["name"])}</td><td>{esc(r["subject"])}</td><td>{"Manual" if r["active"] else "Inactive"}</td><td><a href="{PATH}?edit={esc(r["id"])}">Edit</a></td></tr>' for r in rows)
+            rules={r['id']:read_rule(c,cid,r['id']) for r in rows}
+            rule=read_rule(c,cid,edit) if edit else read_rule(c,cid,'')
+            recent=execute_sql(c,'SELECT d.*,t.name FROM email_automation_dispatches d JOIN email_templates t ON t.company_id=d.company_id AND t.id=d.template_id WHERE d.company_id=:tenant ORDER BY d.claimed_at DESC LIMIT 30',(cid,)).fetchall()
+        links=''.join(f'<tr><td>{esc(r["name"])}</td><td>{esc(r["subject"])}</td><td>{("Manual + automatic" if r["active"] else "Automatic") if rules[r["id"]]["enabled"] else ("Manual" if r["active"] else "Inactive")}</td><td><a href="{PATH}?edit={esc(r["id"])}">Edit</a></td></tr>' for r in rows)
         options=''.join(f'<option value="{{{{{name}}}}}">{esc(label)} — {{{{{name}}}}}</option>' for name,label in FIELDS.items())
         bcc=', '.join(json.loads(row.get('bcc_json','[]')))
+        dispatch_rows=''.join(f'<tr><td>{esc(x["claimed_at"])}</td><td>{esc(x["name"])}</td><td>{esc(x["outcome"])}</td><td>{esc(x["result"])}</td><td><a href="/operations/reservations/{int(x["reservation_id"])}">Booking / enquiry</a></td></tr>' for x in recent)
         form=f'''<h1>Email templates</h1><p><a href="/setup">Return to Setup</a></p>
         {"<p class='ok'>Template saved.</p>" if saved else ""}
         <div class="card"><h2>Saved templates</h2><table><thead><tr><th>Name</th><th>Subject</th><th>Sending</th><th></th></tr></thead><tbody>{links or '<tr><td colspan="4">No templates yet.</td></tr>'}</tbody></table>
@@ -154,9 +159,10 @@ def register_email_templates(app):
         <label>Message</label><textarea id="template-message" name="body" rows="18" required maxlength="50000" style="width:100%;min-height:16em">{esc(row.get('body',''))}</textarea>
         <label>Send blind copies to (optional)</label><input name="copy_recipients" value="{esc(bcc)}" placeholder="name@example.com, another@example.com">
         <p>Separate addresses with commas or semicolons. Customers cannot see blind-copy addresses.</p>
-        <label><input type="checkbox" name="active" value="yes" {"checked" if row.get('active',1) else ""}> Available for manual sending</label>
-        <p>Automatic sending is not enabled in this version. All emails require review.</p>
+        <label class="authorisation-check"><input type="checkbox" name="active" value="yes" {"checked" if row.get('active',1) else ""}><span>Available for manual sending</span></label>
+        {controls(rule)}
         <button>Save template</button></form>
+        <div class="card"><h2>Recent automatic sending results</h2><table><thead><tr><th>Claimed (UTC)</th><th>Template</th><th>Outcome</th><th>Result</th><th>Reservation</th></tr></thead><tbody>{dispatch_rows or '<tr><td colspan="5">No automatic sending attempts yet.</td></tr>'}</tbody></table></div>
         <script>function insertField(id){{const el=document.getElementById(id),v=document.getElementById('template-field').value;el.setRangeText(v,el.selectionStart,el.selectionEnd,'end');el.focus();}}</script>'''
         return _page(context,form)
 
@@ -170,8 +176,9 @@ def register_email_templates(app):
             if not name or len(name)>120 or '\r' in name or '\n' in name: raise ValueError('Enter a template name of up to 120 characters.')
             if not subject or len(subject)>200 or '\r' in subject or '\n' in subject: raise ValueError('Enter a subject of up to 200 characters.')
             if not body.strip() or len(body)>50000: raise ValueError('Enter a message of up to 50,000 characters.')
-            tokens(subject,True);tokens(body)
+            fields=tokens(subject,True)|tokens(body)
             copies=copy_addresses(data.get('copy_recipients',''))
+            auto_enabled,settings=parse_rule(data,fields & PAYMENT_FIELDS)
         except ValueError as e: raise HTTPException(400,str(e)) from None
         active=int(data.get('active')=='yes');revision=uuid4().hex
         with db.reservation_write_transaction(cid) as c:
@@ -187,5 +194,9 @@ def register_email_templates(app):
             else:
                 execute_sql(c,'INSERT INTO email_templates(company_id,id,name,subject,body,bcc_json,active,revision,updated_at) VALUES(:tenant,:id,:name,:subject,:body,:bcc,:active,:rev,:time)',
                             (cid,tid,name,subject,body,after['bcc_json'],active,revision,iso_now()))
+            previous_rule=read_rule(c,cid,tid)
+            save_rule(c,cid,tid,auto_enabled,settings)
+            after['automation']=read_rule(c,cid,tid)
+            if before:before['automation']=previous_rule
             audit(db,context,cid,'EMAIL_TEMPLATE_SAVED','email_template',tid,before=before,after=after,connection=c)
         return RedirectResponse(PATH+'?saved=1&edit='+tid,303)
