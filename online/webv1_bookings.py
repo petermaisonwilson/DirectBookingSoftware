@@ -514,7 +514,21 @@ def register_booking_routes(app) -> None:
             if action=='BOOKING_CONFIRMED_WITHOUT_PAYMENT': return 'Confirmed booking without payment' + (f": {after.get('reason')}" if after.get('reason') else '')
             labels={'BOOKING_STATUS_CHANGED':'Booking status changed','BOOKING_STATUS_AUTOMATIC':'Booking status updated automatically'}
             return labels.get(action, action.replace('_',' ').title())
-        history_rows = ''.join(f'<tr><td>{esc(_fmt_when(h["created_at"]))}</td><td>{esc(((h["first_name"] or "")+" "+(h["last_name"] or "")).strip() or h["actor_role"] or "System")}</td><td>{esc(history_text(h))}</td></tr>' for h in hist) or '<tr><td colspan="3" class="muted">No history yet.</td></tr>'
+        from .webv1_customer_communications import communication_history, communication_summary, EVENTS
+        grouped=communication_history(database,cid,int(master['id'])) if master else {}
+        shown=set(); history_parts=[]
+        for h in hist:
+            entry=esc(history_text(h))
+            if h['action'] in EVENTS:
+                try: ref=json.loads(h['after_json'] or '{}').get('reference')
+                except (TypeError,ValueError): ref=None
+                if ref in grouped:
+                    if ref in shown: continue
+                    shown.add(ref)
+                    entry=communication_summary(int(master['id']),ref,grouped[ref])
+            actor=((h["first_name"] or "")+" "+(h["last_name"] or "")).strip() or h["actor_role"] or "System"
+            history_parts.append(f'<tr><td>{esc(_fmt_when(h["created_at"]))}</td><td>{esc(actor)}</td><td>{entry}</td></tr>')
+        history_rows=''.join(history_parts) or '<tr><td colspan="3" class="muted">No history yet.</td></tr>'
         cancelled = str(b['status'] or '').lower() == 'cancelled' or str(b['internal_state'] or '') == 'RELEASED'
         cancellation = one(database, 'SELECT * FROM booking_cancellations WHERE company_id=:q205_0 AND booking_id=:q205_1', (cid, booking_id))
         if cancelled:

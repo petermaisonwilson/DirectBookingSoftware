@@ -4,7 +4,7 @@ No lifecycle action, GET request or retry worker sends email. A compose POST
 creates an immutable preview; a separate authorised Send POST claims it once.
 Transport credentials are encrypted and never returned to the browser or audit data.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from hashlib import sha256
 import json
@@ -151,7 +151,9 @@ def deliver(cid,details,*,config=_CONFIG_UNSET):
 
 def _local(value):
     try:
-        return datetime.fromisoformat(str(value)).astimezone(ZoneInfo('Europe/Paris')).strftime('%d/%m/%Y %H:%M:%S')
+        dt=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+        if dt.tzinfo is None: dt=dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ZoneInfo('Europe/Paris')).strftime('%d/%m/%Y %H:%M:%S')
     except ValueError:
         return str(value)
 
@@ -174,10 +176,71 @@ def _group(events):
     return grouped
 
 
+def communication_history(database,cid,rid):
+    """Canonical tenant-scoped communication read model."""
+    with database.connect() as c:
+        _master(c,cid,rid)
+        return _group(_events(c,cid,rid))
+
+
+def _communication_status(events):
+    last=events[-1]
+    outcome=(last.get('after') or {}).get('outcome')
+    if last['event_type']=='COMMUNICATION_RESULT':
+        return {'accepted':'Sent — accepted by mail provider','not_sent':'Not sent',
+                'uncertain':'Delivery uncertain — check provider before resending'}.get(outcome,'Unknown outcome')
+    return {'COMMUNICATION_PREVIEW':'Preview only — not sent',
+            'COMMUNICATION_CANCELLED':'Cancelled - not sent',
+            'COMMUNICATION_APPROVED':'Approved - outcome unknown; check before resending'}.get(last['event_type'],'Unknown')
+
+
+def _communication_links(rid,ref):
+    base=_url(rid); token=quote(str(ref),safe='')
+    return (f'<span class="communication-controls"><a href="{base}/original/{token}">View original email</a> | '
+            f'<a href="{base}/original/{token}?print_view=1">Print</a> | '
+            f'<a href="{base}?resend={token}#compose-email" title="Copy for new authorised send">Resend</a></span>')
+
+
+def communication_summary(rid,ref,events):
+    details=events[0]['after']
+    approval=next((e for e in events if e['event_type']=='COMMUNICATION_APPROVED'),None)
+    result=next((e for e in events if e['event_type']=='COMMUNICATION_RESULT'),None)
+    sender=(approval or {}).get('after',{}).get('sender') or details.get('sender') or 'Not configured / not recorded'
+    reason=(result or {}).get('after',{}).get('result','')
+    latest=events[-1]
+    related=details.get('resend_of')
+    relation=(f'<br>Resend of: <a href="{_url(rid)}/original/{quote(str(related),safe="")}">{esc(related)}</a>'
+              if related else '')
+    return (f'<strong>{esc(details.get("subject",""))}</strong> — {esc(_communication_status(events))}<br>'
+            f'{esc(details.get("type","Email"))} | From: {esc(sender)} | To: {esc(details.get("recipient",""))}<br>'
+            f'{"Mail provider result" if result else "Approved" if approval else "Prepared or cancelled"}: {esc(_local(latest["created_at"]))} | {esc(latest["actor"])}'
+            f'{f"<br>{esc(reason)}" if reason else ""}{relation}<br>{_communication_links(rid,ref)}')
+
+
+def _original(database,context,cid,rid,ref,print_view=False):
+    events=communication_history(database,cid,rid).get(ref)
+    if not events or events[0]['event_type']!='COMMUNICATION_PREVIEW':
+        raise HTTPException(404,'Communication not found')
+    details=events[0]['after']
+    trail=''.join(f'<li>{esc(_local(e["created_at"]))} | {esc(e["actor"])} | {esc(e["event_type"].replace("COMMUNICATION_","").title())} {esc((e["after"] or {}).get("result",""))}</li>' for e in events)
+    body=f'''<style>@media print{{nav, header, .communication-controls{{display:none!important}} body{{margin:0;padding:0;max-width:none;color:black}}}}</style>
+    <h1>Original email</h1><div class="card"><p>{communication_summary(rid,ref,events)}</p>
+    <p>Communication reference: {esc(ref)}</p>
+    <pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>
+    <h2>Communication audit trail</h2><ul>{trail}</ul></div>
+    <div class="communication-controls"><button type="button" onclick="window.print()">Print / save as PDF</button>
+    <a href="{_url(rid)}#communication-history">Return to Customer Communications</a> |
+    <a href="/operations/reservations/{rid}">Return to Enquiry / Booking</a></div>'''
+    if print_view:
+        body+='<script>window.addEventListener("load",()=>window.print());</script>'
+    return _page(context,'Original email',body)
+
+
 def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',notice=''):
     with database.reservation_write_transaction(cid) as c:
         master=_master(c,cid,rid);customer=_customer(c,master)
         history=_group(_events(c,cid,rid))
+        compose_font=preference(context,'email_font')
         doc=document_for(c,cid,rid,kind=kind,payment_id=payment_id) if kind in ('summary','payment') else None
         if kind not in ('free','summary','payment'):
             raise HTTPException(404,'Message type not found')
@@ -191,6 +254,7 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
                 raise HTTPException(404,'Communication not found')
             previous=earlier[0]['after']
             recipient=previous['recipient'];subject=previous['subject'];message=previous['message']
+            compose_font=previous.get('email_font',DEFAULT_FONT)
             # Historic content may not represent today's reservation. Treat this
             # as a new free-text message and visibly require fresh review.
             kind='free';payment_id=None;source_hash=''
@@ -199,21 +263,15 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
     config=delivery_config(cid,database)
     hist=[]
     for ref,events in reversed(list(history.items())):
-        first=events[0];details=first['after'];last=events[-1];result=last['after']
-        state={'COMMUNICATION_PREVIEW':'Preview only','COMMUNICATION_CANCELLED':'Cancelled - not sent',
-               'COMMUNICATION_APPROVED':'Approved - outcome unknown; check before resending',
-               'COMMUNICATION_RESULT':result.get('outcome','Unknown')}.get(last['event_type'],'Unknown')
+        details=events[0]['after']
         approval=next((e['after'] for e in events if e['event_type']=='COMMUNICATION_APPROVED'),None) or {}
-        sender=approval.get('sender') or details.get('sender')
-        sender_label=sender or 'Not configured / not recorded'
         message_id=approval.get('message_id')
         provider_identity=(f'<br>SMTP Message-ID (attempt): <span data-exact-message>{esc(message_id)}</span>' if message_id else '')
         trail=''.join(f'<li>{esc(_local(e["created_at"]))} | {esc(e["actor"])} | {esc(e["event_type"].replace("COMMUNICATION_","").title())} {esc((e["after"] or {}).get("result",""))}</li>' for e in events)
-        hist.append(f'<section class="card"><h3><span data-exact-message>{esc(details["subject"])}</span> — {esc(state)}</h3>'
-            f'<p>Reference: {esc(ref)}<br>From: <span data-exact-message>{esc(sender_label)}</span><br>To: <span data-exact-message>{esc(details["recipient"])}</span>{provider_identity}<br>Type: {esc(details["type"])}</p>'
+        hist.append(f'<section class="card"><h3>Communication</h3><p>{communication_summary(rid,ref,events)}</p>'
+            f'<p>Reference: {esc(ref)}{provider_identity}</p>'
             f'<details><summary>Exact message and event history</summary><pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>'
-            f'<p>Attachments: none</p><ul>{trail}</ul></details>'
-            f'<p><a href="{base}?resend={quote(ref)}#compose-email">Copy for new authorised send</a></p></section>')
+            f'<p>Attachments: none</p><ul>{trail}</ul></details></section>')
     body=f'''<h1>Customer communications</h1><p><a href="/operations/reservations/{rid}">Return to reservation</a></p>
     <p>{esc(notice)}</p><p>{('Configured sender: '+esc(config['sender'])+'. Delivery requires approval.') if config else 'Email delivery is not configured for this client. No message can be sent.'}</p>
     <p><a href="{base}?kind=summary#compose-email">Compose current customer document</a> | <a href="{base}#compose-email">Free-text email</a></p>
@@ -222,10 +280,10 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
     <div class="card" id="compose-email" style="scroll-margin-top:16px"><h2>Compose email</h2><form method="post" action="{base}/preview">
     <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
     <input type="hidden" name="kind" value="{esc(kind)}"><input type="hidden" name="payment_id" value="{payment_id or ''}">
-    <input type="hidden" name="source_hash" value="{esc(source_hash)}">
+    <input type="hidden" name="source_hash" value="{esc(source_hash)}"><input type="hidden" name="resend_of" value="{esc(resend)}">
     <label>Recipient</label><input type="email" name="recipient" required value="{esc(recipient)}" maxlength="254">
     <label>Subject</label><input name="subject" required value="{esc(subject)}" maxlength="200">
-    <label for="email-message">Message</label><textarea id="email-message" name="message" rows="18" style="display:block;width:100%;min-height:12em;resize:vertical;font-family:{esc(font_stack(preference(context,"email_font")))};font-size:11pt;line-height:1.45;padding:10px;border:1px solid #aeb8c4;border-radius:6px" maxlength="50000" required>{esc(message)}</textarea>
+    <label for="email-message">Message</label><textarea id="email-message" name="message" rows="18" style="display:block;width:100%;min-height:12em;resize:vertical;font-family:{esc(font_stack(compose_font))};font-size:11pt;line-height:1.45;padding:10px;border:1px solid #aeb8c4;border-radius:6px" maxlength="50000" required>{esc(message)}</textarea>
     <p>Attachments: none. Customer document content is included in the message.</p>
     <button>Review email</button></form></div>'''
     return _page(context,'Customer communications',body)
@@ -252,10 +310,26 @@ def _prepare(database,context,cid,rid,data):
         source_hash=_checksum(doc) if doc else ''
         if doc and data.get('source_hash')!=source_hash:
             raise HTTPException(409,'Reservation changed. Reopen composition to review current details.')
+        resend_of=str(data.get('resend_of','')).strip()
+        previous=None
+        if resend_of:
+            prior=_group(_events(c,cid,rid)).get(resend_of)
+            if not prior or prior[0]['event_type']!='COMMUNICATION_PREVIEW' or kind!='free':
+                raise HTTPException(404,'Original communication not found')
+            previous=prior[0]['after']
+        def normal_lines(value):
+            return str(value).replace('\r\n','\n').replace('\r','\n')
+        exact=bool(previous and previous.get('recipient')==recipient and previous.get('subject')==subject
+                   and normal_lines(previous.get('message'))==normal_lines(message))
+        if exact: message=previous['message']
+        selected_font=previous.get('email_font',DEFAULT_FONT) if exact else preference(context,"email_font")
         config=delivery_config(cid,database,c)
         details=dict(config_revision=config.get('revision') if config else None,sender=config['sender'] if config else None,reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
                      type=doc['title'] if doc else 'Free-text email',kind=kind,payment_id=pid,
-                     source_hash=source_hash,attachments=[],email_font=preference(context,"email_font"))
+                     source_hash=source_hash,attachments=[],email_font=selected_font)
+        if resend_of:
+            details.update(resend_of=resend_of,resend_exact=exact)
+            if exact: details["type"]=previous.get("type","Free-text email")
         _event(database,context,c,master,'COMMUNICATION_PREVIEW',details)
     return details
 
@@ -306,13 +380,20 @@ def register_customer_communication_routes(app):
         context=context_for(database,request)
         return _compose(database,context,int(working_company(context)),reservation_id,kind,payment_id,resend,notice)
 
+    @app.get(path+'/original/{reference}',response_class=HTMLResponse)
+    def original(reservation_id:int,reference:str,request:Request,print_view:bool=False):
+        context=context_for(database,request)
+        return _original(database,context,int(working_company(context)),reservation_id,reference,print_view)
+
     @app.post(path+'/preview',response_class=HTMLResponse)
     async def preview(reservation_id:int,request:Request):
         context=context_for(database,request);cid=int(working_company(context));data=await form_data(request)
         require_csrf(context,data)
         details=await run_in_threadpool(_prepare,database,context,cid,reservation_id,data)
         base=_url(reservation_id)
-        return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">
+        resend_notice=(f'<p>Resend of {esc(details["resend_of"])} — {"original wording and font" if details["resend_exact"] else "edited copy"}. Review before sending.</p>'
+                       if details.get('resend_of') else '')
+        return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">{resend_notice}
         <p><strong>From:</strong> <span data-exact-message>{esc(details.get('sender') or 'Not configured')}</span><br><strong>To:</strong> <span data-exact-message>{esc(details['recipient'])}</span><br><strong>Subject:</strong> <span data-exact-message>{esc(details['subject'])}</span></p>
         <pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap;overflow-wrap:anywhere">{esc(details['message'])}</pre><p>Attachments: none</p>
         <form method="post" action="{base}/decision"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">

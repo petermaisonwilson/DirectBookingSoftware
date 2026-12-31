@@ -319,6 +319,41 @@ def main() -> None:
             composed=client.get(communications_url+'?kind=summary')
             stamp=re.search(r'name="source_hash" value="([a-f0-9]+)"',composed.text).group(1)
             stale_ref=preview_message('summary',stamp)
+            original_url=f'{communications_url}/original/{sent_ref}'
+            booking_history=client.get(f'/operations/bookings/{booking_id}').text
+            assert 'Your booking' in booking_history and 'Sent — accepted by mail provider' in booking_history
+            assert 'customer@example.test' in booking_history
+            assert 'View original email' in booking_history and original_url in booking_history
+            assert booking_history.count(f'href="{original_url}"')==1
+            original=client.get(original_url)
+            assert original.status_code==200 and original.headers.get('cache-control')=='no-store'
+            assert 'Customer-approved example &lt;private markup&gt;' in original.text
+            assert 'font-family:Verdana, Geneva, sans-serif' in original.text
+            assert 'Print / save as PDF' in original.text and 'window.print()' in client.get(original_url+'?print_view=1').text
+            assert other.get(original_url).status_code==404
+            assert outsider.get(original_url).status_code==403
+            assert client.get(communications_url+'/original/not-a-reference').status_code==404
+            assert client.post('/setup/presentation',data=dict(font_data,email_font='Calibri'),follow_redirects=False).status_code==303
+            copied=client.get(communications_url,params={'resend':sent_ref})
+            assert f'name="resend_of" value="{sent_ref}"' in copied.text
+            assert 'font-family:Verdana, Geneva, sans-serif' in copied.text and transport.call_count==1
+            resend=client.post(communications_url+'/preview',data={'csrf':csrf,'kind':'free',
+                'resend_of':sent_ref,'recipient':'customer@example.test','subject':'Your booking',
+                'message':'Customer-approved example <private markup>'})
+            assert resend.status_code==200 and 'font-family:Verdana, Geneva, sans-serif' in resend.text
+            resent_ref=re.search(r'name="reference" value="([a-f0-9]+)"',resend.text).group(1)
+            assert resent_ref!=sent_ref and transport.call_count==1
+            assert decide_message(resent_ref,'send').status_code==303 and transport.call_count==2
+            assert transport.call_args.args[1]['resend_of']==sent_ref
+            assert transport.call_args.args[1]['resend_exact'] is True
+            assert transport.call_args.args[1]['email_font']=='Verdana'
+            assert 'Resend of:' in client.get(communications_url+'/original/'+resent_ref).text
+            assert 'Customer-approved example &lt;private markup&gt;' in client.get(original_url).text
+            assert client.post('/setup/presentation',data=font_data,follow_redirects=False).status_code==303
+            invalid=client.post(communications_url+'/preview',data={'csrf':csrf,'kind':'free',
+                'resend_of':'nonexistent','recipient':'customer@example.test','subject':'Your booking','message':'test'})
+            assert invalid.status_code==404 and transport.call_count==2
+
         # Exercise the genuine MIME composition without contacting any provider.
         from online.webv1_customer_communications import deliver
         with patch('online.webv1_customer_communications.delivery_config',return_value={

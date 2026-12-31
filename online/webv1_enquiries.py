@@ -77,6 +77,10 @@ def _edit_history(database, company_id: int, enquiry_id: int) -> str:
                 name=esc(names.get(str(key),'Item '+str(key)))
                 changes.append(f'{name} changed from {old} to {new}')
         return changes
+    from .webv1_customer_communications import communication_history, communication_summary, EVENTS
+    master=one(database,'SELECT id FROM reservations WHERE company_id=:tenant AND enquiry_id=:enquiry',(company_id,enquiry_id))
+    grouped=communication_history(database,company_id,int(master['id'])) if master else {}
+    shown=set()
     entries=[]
     for event in events:
         try:
@@ -84,6 +88,12 @@ def _edit_history(database, company_id: int, enquiry_id: int) -> str:
             after=json.loads(event['after_json'] or '{}')
         except (ValueError,TypeError): continue
         action=str(event['action'] or '')
+        if action in EVENTS and after.get('reference') in grouped:
+            ref=after['reference']
+            if ref not in shown:
+                shown.add(ref)
+                entries.append(f'<div>{communication_summary(int(master["id"]),ref,grouped[ref])}</div>')
+            continue
         changes=[]
         before_method = historic_method(before)
         after_method = historic_method(after) or before_method
