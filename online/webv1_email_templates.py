@@ -133,19 +133,23 @@ def _page(context,body,status=200):
 def register_email_templates(app):
     db=app.state.database
     @app.get(PATH,response_class=HTMLResponse)
-    def index(request:Request,edit:str='',saved:int=0):
+    def index(request:Request,edit:str='',saved:int=0,duplicate:str=''):
         context=context_for(db,request);cid=int(working_company(context))
         with db.connect() as c:
             rows=template_rows(c,cid,True)
             row=get_template(c,cid,edit,False) if edit else {}
             rules={r['id']:read_rule(c,cid,r['id']) for r in rows}
             rule=read_rule(c,cid,edit) if edit else read_rule(c,cid,'')
+            if duplicate and not edit:
+                row=get_template(c,cid,duplicate,False)
+                row=dict(row,name=row['name'][:113]+' (copy)',active=0,revision='')
+                rule=dict(read_rule(c,cid,duplicate),enabled=0)
             recent=execute_sql(c,'SELECT d.*,t.name FROM email_automation_dispatches d JOIN email_templates t ON t.company_id=d.company_id AND t.id=d.template_id WHERE d.company_id=:tenant ORDER BY d.claimed_at DESC LIMIT 30',(cid,)).fetchall()
-        links=''.join(f'<tr><td>{esc(r["name"])}</td><td>{esc(r["subject"])}</td><td>{("Manual + automatic" if r["active"] else "Automatic") if rules[r["id"]]["enabled"] else ("Manual" if r["active"] else "Inactive")}</td><td><a href="{PATH}?edit={esc(r["id"])}">Edit</a></td></tr>' for r in rows)
+        links=''.join(f'<tr><td>{esc(r["name"])}</td><td>{esc(r["subject"])}</td><td>{("Manual + automatic" if r["active"] else "Automatic") if rules[r["id"]]["enabled"] else ("Manual" if r["active"] else "Inactive — no sending method selected")}</td><td><a href="{PATH}?edit={esc(r["id"])}">Edit</a> | <a href="{PATH}/preview?template_id={esc(r["id"])}">Preview / test</a> | <a href="{PATH}?duplicate={esc(r["id"])}">Duplicate</a></td></tr>' for r in rows)
         options=''.join(f'<option value="{{{{{name}}}}}">{esc(label)} — {{{{{name}}}}}</option>' for name,label in FIELDS.items())
         bcc=', '.join(json.loads(row.get('bcc_json','[]')))
         dispatch_rows=''.join(f'<tr><td>{esc(x["claimed_at"])}</td><td>{esc(x["name"])}</td><td>{esc(x["outcome"])}</td><td>{esc(x["result"])}</td><td><a href="/operations/reservations/{int(x["reservation_id"])}">Booking / enquiry</a></td></tr>' for x in recent)
-        form=f'''<h1>Email templates</h1><p><a href="/setup">Return to Setup</a></p>
+        form=f'''<h1>Email templates</h1><p><a href="/setup">Return to Setup</a> | <a href="/operations/communications">Communications Centre</a></p>
         {"<p class='ok'>Template saved.</p>" if saved else ""}
         <div class="card"><h2>Saved templates</h2><table><thead><tr><th>Name</th><th>Subject</th><th>Sending</th><th></th></tr></thead><tbody>{links or '<tr><td colspan="4">No templates yet.</td></tr>'}</tbody></table>
         <p><a class="button secondary" href="{PATH}">Create new template</a></p></div>
@@ -161,10 +165,55 @@ def register_email_templates(app):
         <p>Separate addresses with commas or semicolons. Customers cannot see blind-copy addresses.</p>
         <label class="authorisation-check"><input type="checkbox" name="active" value="yes" {"checked" if row.get('active',1) else ""}><span>Available for manual sending</span></label>
         {controls(rule)}
+        <p id="inactive-warning" role="status" {"hidden" if row.get("active",1) or rule["enabled"] else ""}>Warning: this template will be inactive because neither sending option is selected.</p>
         <button>Save template</button></form>
         <div class="card"><h2>Recent automatic sending results</h2><table><thead><tr><th>Claimed (UTC)</th><th>Template</th><th>Outcome</th><th>Result</th><th>Reservation</th></tr></thead><tbody>{dispatch_rows or '<tr><td colspan="5">No automatic sending attempts yet.</td></tr>'}</tbody></table></div>
-        <script>function insertField(id){{const el=document.getElementById(id),v=document.getElementById('template-field').value;el.setRangeText(v,el.selectionStart,el.selectionEnd,'end');el.focus();}}</script>'''
+        <script>function insertField(id){{const el=document.getElementById(id),v=document.getElementById('template-field').value;el.setRangeText(v,el.selectionStart,el.selectionEnd,'end');el.focus();}}\n        (()=>{{const manual=document.querySelector('[name=active]'),auto=document.querySelector('[name=auto_enabled]'),warning=document.getElementById('inactive-warning');const refresh=()=>{{warning.hidden=manual.checked||auto.checked;}};manual.addEventListener('change',refresh);auto.addEventListener('change',refresh);refresh();}})();</script>'''
         return _page(context,form)
+
+    @app.get(PATH+'/preview',response_class=HTMLResponse)
+    def preview(request:Request,template_id:str,reservation_id:int|None=None,payment_id:str=''):
+        try:payment_id=int(payment_id) if payment_id else None
+        except ValueError:raise HTTPException(400,'Choose a valid payment') from None
+        context=context_for(db,request);cid=int(working_company(context))
+        from .font_preferences import font_stack,preference
+        from .webv1_customer_communications import _url
+        with db.connect() as c:
+            template=get_template(c,cid,template_id,False)
+            reservations=execute_sql(c,'SELECT r.id,COALESCE(b.reference,r.reference) AS ref,cr.first_name,cr.last_name FROM reservations r '
+                'LEFT JOIN bookings b ON b.company_id=r.company_id AND b.id=r.booking_id '
+                'LEFT JOIN customer_records cr ON cr.company_id=r.company_id AND cr.id=r.customer_id WHERE r.company_id=:tenant ORDER BY r.id DESC',(cid,)).fetchall()
+            options=''.join(f'<option value="{int(r["id"])}" {"selected" if r["id"]==reservation_id else ""}>{esc(r["ref"])} — {esc(r["first_name"] or "")} {esc(r["last_name"] or "")}</option>' for r in reservations)
+            payment_options=''
+            result=''
+            if reservation_id is not None:
+                if not any(r['id']==reservation_id for r in reservations):raise HTTPException(404,'Reservation not found')
+                payments=execute_sql(c,'SELECT p.id,p.amount,p.payment_date FROM booking_payments p WHERE p.company_id=:tenant AND p.reservation_id=:rid '
+                    'AND NOT EXISTS(SELECT 1 FROM booking_payment_voids v WHERE v.company_id=p.company_id AND v.payment_id=p.id) ORDER BY p.id DESC',(cid,reservation_id)).fetchall()
+                if payment_id is not None and not any(p['id']==payment_id for p in payments):raise HTTPException(404,'Payment not found')
+                payment_options=''.join(f'<option value="{int(p["id"])}" {"selected" if p["id"]==payment_id else ""}>{esc(p["payment_date"])} — {esc(p["amount"])}</option>' for p in payments)
+                try:
+                    rendered=render_template(c,cid,reservation_id,template_id,payment_id,automatic=True)
+                except HTTPException as e:
+                    if e.status_code!=409:raise
+                    result=f'<p class="card">{esc(e.detail)}</p>'
+                else:
+                    subject=('[TEST] '+rendered['subject'])[:200]
+                    result=f'''<div class="card"><h2>Template preview</h2>
+                    <p>Normal recipient: {esc(rendered['recipient'])}<br>Subject: {esc(rendered['subject'])}<br>Blind copies: {esc(", ".join(rendered['copy_recipients']) or "None")}</p>
+                    <pre style="font-family:{esc(font_stack(preference(context,'email_font')))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(rendered['message'])}</pre>
+                    <h3>Send a test copy</h3><p>Uses the selected booking's real data. Enter your own test email address; no customer or blind-copy address is filled automatically. The test is recorded as a reviewed free-text communication on this booking.</p>
+                    <form method="post" action="{_url(reservation_id)}/preview">
+                    <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}"><input type="hidden" name="kind" value="free">
+                    <input type="hidden" name="subject" value="{esc(subject)}"><textarea name="message" hidden>{esc(rendered['message'])}</textarea>
+                    <label>Test recipient</label><input type="email" name="recipient" required maxlength="254" autocomplete="off">
+                    <button>Review test email</button></form></div>'''
+        return _page(context,f'''<h1>Preview / test template</h1><p><a href="{PATH}?edit={esc(template_id)}">Return to template</a></p>
+        <div class="card"><h2>{esc(template['name'])}</h2><form method="get" action="{PATH}/preview">
+        <input type="hidden" name="template_id" value="{esc(template_id)}"><label>Sample booking or enquiry</label>
+        <select name="reservation_id" required onchange="this.form.querySelector('[name=payment_id]')?.remove()"><option value="">Select...</option>{options}</select>
+        {('<label>Sample payment (if required)</label><select name="payment_id"><option value="">Select payment...</option>'+payment_options+'</select>') if payment_options else ''}
+        <button>Preview template</button></form></div>{result}''')
 
     @app.post(PATH)
     async def save(request:Request):

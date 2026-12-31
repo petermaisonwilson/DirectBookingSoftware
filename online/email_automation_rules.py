@@ -34,8 +34,6 @@ def parse_rule(data,fields):
     enabled=int(data.get('auto_enabled')=='yes')
     if not enabled:
         return enabled,None
-    if data.get('auto_authorise')!='yes':
-        raise ValueError('Explicitly authorise automatic sending before saving.')
     mode=str(data.get('auto_trigger',''))
     timing=str(data.get('auto_timing',''))
     status=str(data.get('auto_status',''))
@@ -81,8 +79,8 @@ def controls(rule):
     def select(name,choices,key):
         opts=''.join(f'<option value="{esc(v)}" {"selected" if v==s[key] else ""}>{esc(label)}</option>' for v,label in choices.items())
         return f'<select name="{name}">{opts}</select>'
-    return f'''<h3>Automatic sending</h3>
-    <label class="authorisation-check"><input type="checkbox" name="auto_enabled" value="yes" {"checked" if rule["enabled"] else ""}><span>Enable automatic sending</span></label>
+    return f'''<label class="authorisation-check"><input type="checkbox" name="auto_enabled" value="yes" {"checked" if rule["enabled"] else ""}><span>Available for automatic sending</span></label>
+    <h3>Automatic sending settings</h3>
     <label>Trigger</label>{select("auto_trigger",TRIGGERS,"trigger")}
     <label>Timing</label>{select("auto_timing",{"immediate":"Immediately / on the date","before":"Days before","after":"Days after"},"timing")}
     <div class="grid"><div><label>Number of days</label><input type="number" name="auto_days" min="0" max="365" value="{s['days']}"></div>
@@ -92,5 +90,4 @@ def controls(rule):
     <label>Payment condition</label>{select("auto_payment",PAYMENTS,"payment")}
     <label>Repeat every X days (0 = once)</label><input type="number" name="auto_repeat_days" min="0" max="60" value="{s['repeat_days']}">
     <p>Repeat only arrival or balance-due reminders while payment remains outstanding; stops at departure. No prior events or past due dates are sent on activation. The server checks for due messages each minute.</p>
-    <label class="authorisation-check"><input type="checkbox" name="auto_authorise" value="yes"><span>I authorise automatic sending of this template when its conditions are met.</span></label>
     <p>Preview the wording using a booking before enabling. Disable automatic sending at any time. Do not use these operational rules for marketing emails.</p>'''

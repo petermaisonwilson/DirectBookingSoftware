@@ -176,8 +176,21 @@ class RecoveryTests(OperationalJourneyTests):
             self.assertNotIn('email_automation_dispatches',inspect(engine).get_table_names())
             with engine.connect() as c:
                 self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0018_email_templates')
+            command.upgrade(config,'0019_email_automation')
+            def fail_pause(name,*args,**kwargs):
+                result=original_create(name,*args,**kwargs)
+                if name=='company_email_automation':
+                    raise RuntimeError('Injected failure after pause DDL')
+                return result
+            with patch.object(op,'create_table',side_effect=fail_pause):
+                with self.assertRaisesRegex(RuntimeError,'Injected failure'):
+                    command.upgrade(config,'head')
+            self.assertNotIn('company_email_automation',inspect(engine).get_table_names())
+            with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0019_email_automation')
             command.upgrade(config,'head')
             command.upgrade(config,'head')
+            self.assertIn('company_email_automation',inspect(engine).get_table_names())
             self.assertIn('email_automation_dispatches',inspect(engine).get_table_names())
             self.assertIn('email_templates',inspect(engine).get_table_names())
             self.assertIn('company_smtp_settings',inspect(engine).get_table_names())

@@ -75,7 +75,8 @@ def _eligibility(c,cid,master,s,pid):
     return paid<deposit if condition=='deposit_due' else paid>=deposit
 
 
-def _candidates(c,cid,rule,now,rid=None):
+def _candidates(c,cid,rule,now,rid=None,*,future_until=None):
+    limit=future_until or now
     s=rule['settings'];trigger=s['trigger'];activated=_utc(rule['activated_at'])
     if trigger in EVENTS:
         query='SELECT id,reservation_id,details_json,created_at FROM reservation_history WHERE company_id=:tenant AND event_type=:kind AND id>:minimum'
@@ -86,7 +87,7 @@ def _candidates(c,cid,rule,now,rid=None):
             if s['timing']=='immediate':due=occurred
             else:due=_local_due(occurred.astimezone(ZoneInfo(s['timezone'])).date()+timedelta(days=s['days']),s)
             if due<occurred:due=occurred
-            if due>now:continue
+            if due>limit:continue
             after=json.loads(e['details_json']).get('after') or {}
             pid=after.get('payment_id') if trigger in PAYMENT_TRIGGERS else None
             yield (int(e['reservation_id']),f'event:{trigger}:{e["id"]}',int(pid) if pid else None,due)
@@ -108,14 +109,27 @@ def _candidates(c,cid,rule,now,rid=None):
         repeat=int(s['repeat_days'])
         if repeat:
             today=now.astimezone(ZoneInfo(s['timezone'])).date()
-            if today<day:continue
-            day+=timedelta(days=((today-day).days//repeat)*repeat)
-            if _local_due(day,s)>now:day-=timedelta(days=repeat)
-            if day<anchor+timedelta(days=offset) or day>departure:continue
-        due=_local_due(day,s)
-        if due<activated or due>now:continue
-        key=f'date:{trigger}:{anchor.isoformat()}:{day.isoformat() if repeat else "once"}'
-        yield (rid2,key,None,due)
+            base=day
+            if today>=base:
+                day+=timedelta(days=((today-base).days//repeat)*repeat)
+                if _local_due(day,s)>now:day-=timedelta(days=repeat)
+            if future_until:
+                day=max(day,base)
+            elif day<base or today<base:
+                continue
+        while True:
+            due=_local_due(day,s)
+            if due>limit or (repeat and day>departure):break
+            if due>=activated:
+                key=f'date:{trigger}:{anchor.isoformat()}:{day.isoformat() if repeat else "once"}'
+                yield (rid2,key,None,due)
+            if not repeat or not future_until:break
+            day+=timedelta(days=repeat)
+
+
+def automation_paused(c,cid):
+    row=execute_sql(c,'SELECT paused FROM company_email_automation WHERE company_id=:tenant',(cid,)).fetchone()
+    return bool(row and row['paused'])
 
 
 def _claimed(c,cid,tid,rid,key):
@@ -136,7 +150,7 @@ def _dispatch(database,cid,tid,rid,key,now):
     context=dict(user_id=None,role='automation',acting_company_id=cid)
     with database.reservation_write_transaction(cid) as c:
         rule=read_rule(c,cid,tid)
-        if not rule['enabled'] or _claimed(c,cid,tid,rid,key):return 0
+        if automation_paused(c,cid) or not rule['enabled'] or _claimed(c,cid,tid,rid,key):return 0
         # Re-read trigger dates, state, financials and template inside the shared
         # tenant lock. A competing worker cannot claim the same occurrence.
         candidate=next((q for q in _candidates(c,cid,rule,now,rid) if q[1]==key),None)
@@ -194,7 +208,7 @@ def run_cycle(database,now=None,company_id=None):
         try:
             with database.connect() as c:
                 rule=read_rule(c,cid,tid)
-                if not rule['enabled']:continue
+                if automation_paused(c,cid) or not rule['enabled']:continue
                 due=[]
                 for q in _candidates(c,cid,rule,now):
                     if _claimed(c,cid,tid,q[0],q[1]):continue
