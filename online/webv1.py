@@ -207,3 +207,6 @@ def register_web_v1(app) -> None:
     register_presentation_settings(app)
     from .webv1_smtp_settings import register_smtp_settings
     register_smtp_settings(app)
+
+    from .webv1_email_templates import register_email_templates
+    register_email_templates(app)

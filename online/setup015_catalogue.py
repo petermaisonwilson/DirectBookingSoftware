@@ -167,6 +167,7 @@ def register_catalogue_routes(app) -> None:
         context = context_for(database, request); cid = working_company(context); company = database.company(cid)
         cards = [
             ('smtp_configuration', '<h2>Email Configuration</h2><p>Configure and test this client’s SMTP account.</p><a class="button" href="/setup/email-configuration">Open</a>'),
+            ('email_templates', '<h2>Email Templates</h2><p>Create reusable customer emails with booking data and optional blind copies.</p><a class="button" href="/setup/email-templates">Open</a>'),
             ('presentation', '<h2>Fonts and presentation</h2><p>Choose the system, document and email fonts.</p><a class="button" href="/setup/presentation">Open</a>'),
             ('element_types', '<h2>Element Types</h2><p>Create the Client-controlled groups used by Elements.</p><a class="button" href="/setup/element-types">Open</a>'),
             ('elements', '<h2>Elements</h2><p>Bookable things with their own dates and controlled Element Type.</p><a class="button" href="/setup/elements">Open</a>'),

@@ -71,7 +71,10 @@ class SinkHandler(socketserver.BaseRequestHandler):
                     reply(b'250 Sender accepted')
                 elif upper.startswith(b'RCPT TO:') and authenticated:
                     sink.envelopes[-1].append(command)
-                    reply(b'250 Recipient accepted')
+                    if sink.behavior=='copy_reject' and b'copy@example.test' in command.lower():
+                        reply(b'550 Copy recipient refused')
+                    else:
+                        reply(b'250 Recipient accepted')
                 elif upper==b'DATA' and authenticated:
                     reply(b'354 Send message')
                     body=[]
@@ -279,6 +282,20 @@ def main():
                     decide(ref)
                     result(ref,'accepted')
                     assert len(sink.accepted)==2 and sink.accepted[-1]['Message-ID']==f'<{ref}@example.test>'
+                    from online.webv1_customer_communications import deliver
+                    configured=delivery_config(cid,fixture.db)
+                    payload=dict(recipient=recipient,subject='Test BCC',message='Isolated copy delivery',
+                                 reference='bcc-test',copy_recipients=['copy@example.test'])
+                    outcome,label=deliver(cid,payload,config=configured)
+                    assert outcome=='accepted' and len(sink.accepted)==3
+                    assert sink.accepted[-1]['Bcc'] is None
+                    assert sink.accepted[-1]['To']==recipient
+                    assert any(b'copy@example.test' in x.lower() for x in sink.envelopes[-1])
+                    sink.behavior='copy_reject'
+                    outcome,label=deliver(cid,dict(payload,reference='bcc-partial'),config=configured)
+                    assert outcome=='accepted' and 'blind-copy recipients were refused' in label
+                    assert len(sink.accepted)==4
+
         print('Real isolated SMTP TLS, STARTTLS, approval, rejection, uncertain outcome, sender audit and duplicate protection passed:',fixture.db.dialect_name)
     finally:
         fixture.tearDown()

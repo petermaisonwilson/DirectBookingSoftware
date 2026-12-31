@@ -26,6 +26,7 @@ from .sql import execute_sql
 from .smtp_settings import email_address as _address, saved_settings, public_config, open_authenticated, close_smtp
 from .smtp_secrets import SecretUnavailable
 from .webv1_customer_documents import document_for, document_text
+from .webv1_email_templates import render_template, template_rows
 
 EVENTS = ('COMMUNICATION_PREVIEW','COMMUNICATION_CANCELLED','COMMUNICATION_APPROVED','COMMUNICATION_RESULT')
 
@@ -127,6 +128,8 @@ def deliver(cid,details,*,config=_CONFIG_UNSET):
     message=EmailMessage()
     message['From']=sender;message['To']=details['recipient']
     message['Subject']=details['subject']
+    copies=details.get('copy_recipients',[])
+    if copies: message['Bcc']=', '.join(copies)
     message['Message-ID']=_message_id(details,sender)
     message.set_content(details['message'])
     message.add_alternative(email_html(details),subtype='html')
@@ -137,7 +140,10 @@ def deliver(cid,details,*,config=_CONFIG_UNSET):
         transmitting=True
         refused=server.send_message(message)
         if refused:
-            return 'not_sent','Mail provider refused the recipient.'
+            rejected={str(address).casefold() for address in refused}
+            if details['recipient'].casefold() in rejected:
+                return 'not_sent','Mail provider refused the customer recipient. Any accepted blind copies may still have been sent.'
+            return 'accepted','Accepted by the mail provider; inbox delivery is not guaranteed. One or more blind-copy recipients were refused: '+', '.join(a for a in copies if a.casefold() in rejected)
         return 'accepted','Accepted by the mail provider; inbox delivery is not guaranteed.'
     except (smtplib.SMTPAuthenticationError,smtplib.SMTPRecipientsRefused,smtplib.SMTPSenderRefused,smtplib.SMTPDataError):
         return 'not_sent','Mail provider explicitly rejected the authentication or message.'
@@ -209,12 +215,14 @@ def communication_summary(rid,ref,events):
     reason=(result or {}).get('after',{}).get('result','')
     latest=events[-1]
     related=details.get('resend_of')
+    copies=details.get('copy_recipients',[])
+    copy_line=f'<br>Blind copies: {esc(", ".join(copies))}' if copies else ''
     relation=(f'<br>Resend of: <a href="{_url(rid)}/original/{quote(str(related),safe="")}">{esc(related)}</a>'
               if related else '')
     return (f'<strong>{esc(details.get("subject",""))}</strong> — {esc(_communication_status(events))}<br>'
             f'{esc(details.get("type","Email"))} | From: {esc(sender)} | To: {esc(details.get("recipient",""))}<br>'
             f'{"Mail provider result" if result else "Approved" if approval else "Prepared or cancelled"}: {esc(_local(latest["created_at"]))} | {esc(latest["actor"])}'
-            f'{f"<br>{esc(reason)}" if reason else ""}{relation}<br>{_communication_links(rid,ref)}')
+            f'{f"<br>{esc(reason)}" if reason else ""}{copy_line}{relation}<br>{_communication_links(rid,ref)}')
 
 
 def _original(database,context,cid,rid,ref,print_view=False):
@@ -236,18 +244,26 @@ def _original(database,context,cid,rid,ref,print_view=False):
     return _page(context,'Original email',body)
 
 
-def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',notice=''):
+def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',notice='',template_id=''):
     with database.reservation_write_transaction(cid) as c:
         master=_master(c,cid,rid);customer=_customer(c,master)
         history=_group(_events(c,cid,rid))
         compose_font=preference(context,'email_font')
+        templates=template_rows(c,cid)
+        template=None;copies=[]
+        if template_id and not resend:
+            template=render_template(c,cid,rid,template_id,payment_id)
+            kind='template'
         doc=document_for(c,cid,rid,kind=kind,payment_id=payment_id) if kind in ('summary','payment') else None
-        if kind not in ('free','summary','payment'):
+        if kind not in ('free','summary','payment','template') or (kind=='template' and not template):
             raise HTTPException(404,'Message type not found')
         source_hash=_checksum(doc) if doc else ''
         subject=f'{doc["title"]} - {doc["reference"]}' if doc else ''
         message=document_text(doc) if doc else ''
         recipient=customer['email']
+        if template:
+            subject=template['subject'];message=template['message'];recipient=template['recipient']
+            source_hash=_checksum(template);copies=template['copy_recipients']
         if resend:
             earlier=history.get(resend)
             if not earlier or earlier[0]['event_type']!='COMMUNICATION_PREVIEW':
@@ -255,6 +271,8 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
             previous=earlier[0]['after']
             recipient=previous['recipient'];subject=previous['subject'];message=previous['message']
             compose_font=previous.get('email_font',DEFAULT_FONT)
+            copies=previous.get('copy_recipients',[])
+            template_id=''
             # Historic content may not represent today's reservation. Treat this
             # as a new free-text message and visibly require fresh review.
             kind='free';payment_id=None;source_hash=''
@@ -272,14 +290,18 @@ def _compose(database,context,cid,rid,kind='free',payment_id=None,resend='',noti
             f'<p>Reference: {esc(ref)}{provider_identity}</p>'
             f'<details><summary>Exact message and event history</summary><pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};white-space:pre-wrap;overflow-wrap:anywhere">{esc(details["message"])}</pre>'
             f'<p>Attachments: none</p><ul>{trail}</ul></details></section>')
+    options=''.join(f'<option value="{esc(t["id"])}" {"selected" if t["id"]==template_id else ""}>{esc(t["name"])}</option>' for t in templates)
+    payment_field=f'<input type="hidden" name="payment_id" value="{payment_id}">' if payment_id else ''
+    picker=(f'<form method="get" action="{base}#compose-email">{payment_field}<label>Choose email template</label><select name="template_id" required><option value="">Select template...</option>{options}</select><button>Use template</button></form>' if options else '<p>No saved email templates. <a href="/setup/email-templates">Create a template in Setup</a>.</p>')
+    copy_note=f'<p>Blind copies: {esc(", ".join(copies))}</p>' if copies else ''
     body=f'''<h1>Customer communications</h1><p><a href="/operations/reservations/{rid}">Return to reservation</a></p>
     <p>{esc(notice)}</p><p>{('Configured sender: '+esc(config['sender'])+'. Delivery requires approval.') if config else 'Email delivery is not configured for this client. No message can be sent.'}</p>
     <p><a href="{base}?kind=summary#compose-email">Compose current customer document</a> | <a href="{base}#compose-email">Free-text email</a></p>
     <h2 id="communication-history">Communication history</h2>
     {''.join(hist) or '<p>No customer communications recorded.</p>'}
-    <div class="card" id="compose-email" style="scroll-margin-top:16px"><h2>Compose email</h2><form method="post" action="{base}/preview">
+    <div class="card" id="compose-email" style="scroll-margin-top:16px"><h2>Compose email</h2>{picker}{copy_note}<form method="post" action="{base}/preview">
     <input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">
-    <input type="hidden" name="kind" value="{esc(kind)}"><input type="hidden" name="payment_id" value="{payment_id or ''}">
+    <input type="hidden" name="template_id" value="{esc(template_id)}"><input type="hidden" name="kind" value="{esc(kind)}"><input type="hidden" name="payment_id" value="{payment_id or ''}">
     <input type="hidden" name="source_hash" value="{esc(source_hash)}"><input type="hidden" name="resend_of" value="{esc(resend)}">
     <label>Recipient</label><input type="email" name="recipient" required value="{esc(recipient)}" maxlength="254">
     <label>Subject</label><input name="subject" required value="{esc(subject)}" maxlength="200">
@@ -299,16 +321,17 @@ def _prepare(database,context,cid,rid,data):
         if not message.strip() or len(message)>50000:
             raise ValueError('Enter a message of up to 50,000 characters')
         kind=data.get('kind','free')
-        if kind not in ('free','summary','payment'):
+        if kind not in ('free','summary','payment','template'):
             raise ValueError('Unknown message type')
-        pid=int(data['payment_id']) if kind=='payment' and data.get('payment_id') else None
+        pid=int(data['payment_id']) if kind in ('payment','template') and data.get('payment_id') else None
     except (ValueError,TypeError) as exc:
         raise HTTPException(400,str(exc)) from None
     with database.reservation_write_transaction(cid) as c:
         master=_master(c,cid,rid)
-        doc=document_for(c,cid,rid,kind=kind,payment_id=pid) if kind!='free' else None
-        source_hash=_checksum(doc) if doc else ''
-        if doc and data.get('source_hash')!=source_hash:
+        doc=document_for(c,cid,rid,kind=kind,payment_id=pid) if kind in ('summary','payment') else None
+        template=render_template(c,cid,rid,str(data.get('template_id','')),pid) if kind=='template' else None
+        source_hash=_checksum(template or doc) if template or doc else ''
+        if (template or doc) and data.get('source_hash')!=source_hash:
             raise HTTPException(409,'Reservation changed. Reopen composition to review current details.')
         resend_of=str(data.get('resend_of','')).strip()
         previous=None
@@ -323,13 +346,20 @@ def _prepare(database,context,cid,rid,data):
                    and normal_lines(previous.get('message'))==normal_lines(message))
         if exact: message=previous['message']
         selected_font=previous.get('email_font',DEFAULT_FONT) if exact else preference(context,"email_font")
+        copies=(previous or template or {}).get('copy_recipients',[])
+        # Do not send duplicate copies to the selected customer address.
+        copies=[a for a in copies if a.casefold()!=recipient.casefold()]
         config=delivery_config(cid,database,c)
         details=dict(config_revision=config.get('revision') if config else None,sender=config['sender'] if config else None,reference=uuid4().hex,recipient=recipient,subject=subject,message=message,
                      type=doc['title'] if doc else 'Free-text email',kind=kind,payment_id=pid,
-                     source_hash=source_hash,attachments=[],email_font=selected_font)
+                     source_hash=source_hash,attachments=[],email_font=selected_font,copy_recipients=copies)
+        if template:
+            details.update(type=template['template_name'],template_id=template['template_id'],template_revision=template['template_revision'])
         if resend_of:
             details.update(resend_of=resend_of,resend_exact=exact)
             if exact: details["type"]=previous.get("type","Free-text email")
+            for key in ('template_id','template_revision'):
+                if key in previous: details[key]=previous[key]
         _event(database,context,c,master,'COMMUNICATION_PREVIEW',details)
     return details
 
@@ -350,7 +380,8 @@ def _approve(database,context,cid,rid,ref,decision):
             _event(database,context,c,master,'COMMUNICATION_CANCELLED',{'reference':ref})
             return 'Cancelled. No email sent.'
         if details['kind']!='free':
-            current=document_for(c,cid,rid,kind=details['kind'],payment_id=details['payment_id'])
+            current=(render_template(c,cid,rid,details['template_id'],details['payment_id']) if details['kind']=='template'
+                     else document_for(c,cid,rid,kind=details['kind'],payment_id=details['payment_id']))
             if _checksum(current)!=details['source_hash']:
                 raise HTTPException(409,'Reservation changed. Prepare a new message before sending.')
         config=delivery_config(cid,database,c)
@@ -360,14 +391,14 @@ def _approve(database,context,cid,rid,ref,decision):
         message_id=_message_id(details,sender) if sender else None
         # Persist an approval/claim before any external side effect. A duplicate
         # POST, browser refresh or crash cannot trigger an automatic resend.
-        _event(database,context,c,master,'COMMUNICATION_APPROVED',{'reference':ref,'recipient':details['recipient'],'sender':sender,'message_id':message_id})
+        _event(database,context,c,master,'COMMUNICATION_APPROVED',{'reference':ref,'recipient':details['recipient'],'sender':sender,'message_id':message_id,'copy_recipients':details.get('copy_recipients',[])})
     try:
         outcome,label=deliver(cid,details,config=config)
     except Exception:
         outcome,label='uncertain','Delivery is not confirmed. Check the provider before manually resending.'
     with database.reservation_write_transaction(cid) as c:
         master=_master(c,cid,rid)
-        _event(database,context,c,master,'COMMUNICATION_RESULT',dict(reference=ref,outcome=outcome,result=label,sender=sender,message_id=message_id))
+        _event(database,context,c,master,'COMMUNICATION_RESULT',dict(reference=ref,outcome=outcome,result=label,sender=sender,message_id=message_id,copy_recipients=details.get('copy_recipients',[])))
     return label
 
 
@@ -376,9 +407,9 @@ def register_customer_communication_routes(app):
     path='/operations/reservations/{reservation_id:int}/communications'
 
     @app.get(path,response_class=HTMLResponse)
-    def compose(reservation_id:int,request:Request,kind:str='free',payment_id:int|None=None,resend:str='',notice:str=''):
+    def compose(reservation_id:int,request:Request,kind:str='free',payment_id:int|None=None,resend:str='',notice:str='',template_id:str=''):
         context=context_for(database,request)
-        return _compose(database,context,int(working_company(context)),reservation_id,kind,payment_id,resend,notice)
+        return _compose(database,context,int(working_company(context)),reservation_id,kind,payment_id,resend,notice,template_id)
 
     @app.get(path+'/original/{reference}',response_class=HTMLResponse)
     def original(reservation_id:int,reference:str,request:Request,print_view:bool=False):
@@ -391,9 +422,10 @@ def register_customer_communication_routes(app):
         require_csrf(context,data)
         details=await run_in_threadpool(_prepare,database,context,cid,reservation_id,data)
         base=_url(reservation_id)
+        copy_note=f'<p>Blind copies: {esc(", ".join(details.get("copy_recipients",[])))}</p>' if details.get('copy_recipients') else ''
         resend_notice=(f'<p>Resend of {esc(details["resend_of"])} — {"original wording and font" if details["resend_exact"] else "edited copy"}. Review before sending.</p>'
                        if details.get('resend_of') else '')
-        return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">{resend_notice}
+        return _page(context,'Review email',f'''<h1>Review email before sending</h1><div class="card">{resend_notice}{copy_note}
         <p><strong>From:</strong> <span data-exact-message>{esc(details.get('sender') or 'Not configured')}</span><br><strong>To:</strong> <span data-exact-message>{esc(details['recipient'])}</span><br><strong>Subject:</strong> <span data-exact-message>{esc(details['subject'])}</span></p>
         <pre data-exact-message style="font-family:{esc(font_stack(details.get("email_font",DEFAULT_FONT)))};font-size:11pt;white-space:pre-wrap;overflow-wrap:anywhere">{esc(details['message'])}</pre><p>Attachments: none</p>
         <form method="post" action="{base}/decision"><input type="hidden" name="csrf" value="{esc(context['csrf_token'])}">

@@ -354,6 +354,60 @@ def main() -> None:
                 'resend_of':'nonexistent','recipient':'customer@example.test','subject':'Your booking','message':'test'})
             assert invalid.status_code==404 and transport.call_count==2
 
+        # Client-owned reusable templates and BCC survive the same reviewed send path.
+        template_path='/setup/email-templates'
+        assert template_path in client.get('/setup').text
+        assert outsider.get(template_path).status_code==403
+        template_data={'csrf':csrf,'name':'Arrival instructions','subject':'Welcome {{booking_reference}}',
+            'body':'Hello {{customer_name}}. Arrive {{arrival_date}}. Outstanding {{outstanding_balance}}.\n{{booking_summary}}',
+            'copy_recipients':'office@example.test; manager@example.test','active':'yes'}
+        assert client.post(template_path,data=dict(template_data,csrf='bad')).status_code==403
+        assert client.post(template_path,data=dict(template_data,subject='{{bad_field}}')).status_code==400
+        assert client.post(template_path,data=dict(template_data,copy_recipients='invalid')).status_code==400
+        created=client.post(template_path,data=template_data,follow_redirects=False)
+        assert created.status_code==303,created.text
+        tid=re.search(r'edit=([a-f0-9]+)',created.headers['location']).group(1)
+        editor=client.get(template_path,params={'edit':tid})
+        rev=re.search(r'name="revision" value="([a-f0-9]+)"',editor.text).group(1)
+        assert 'Arrival instructions' in editor.text and 'office@example.test' in editor.text
+        assert other.get(template_path,params={'edit':tid}).status_code==404
+        assert other.get(communications_url,params={'template_id':tid}).status_code==404
+        assert client.post(template_path,data=template_data).status_code==409
+        selection=client.get(communications_url,params={'template_id':tid})
+        assert selection.status_code==200,selection.text
+        assert '10/06/2035' in selection.text and 'EUR 230.00' in selection.text and 'office@example.test' in selection.text
+        assert '{{arrival_date}}' not in selection.text
+        thash=re.search(r'name="source_hash" value="([a-f0-9]+)"',selection.text).group(1)
+        template_preview={'csrf':csrf,'kind':'template','template_id':tid,'source_hash':thash,
+            'recipient':'customer@example.test','subject':'Welcome test','message':'Actual reviewed wording'}
+        with patch('online.webv1_customer_communications.deliver',return_value=('accepted','Template test accepted')) as transport:
+            response=client.post(communications_url+'/preview',data=template_preview)
+            assert response.status_code==200,response.text
+            assert 'office@example.test' in response.text and transport.call_count==0
+            tref=re.search(r'name="reference" value="([a-f0-9]+)"',response.text).group(1)
+            assert decide_message(tref,'send').status_code==303 and transport.call_count==1
+            assert transport.call_args.args[1]['copy_recipients']==['office@example.test','manager@example.test']
+            assert transport.call_args.args[1]['template_id']==tid
+            assert decide_message(tref,'send').status_code==303 and transport.call_count==1
+            original=client.get(communications_url+'/original/'+tref)
+            assert 'Actual reviewed wording' in original.text and 'office@example.test' in original.text
+            stale=client.post(communications_url+'/preview',data=template_preview)
+            stale_template_ref=re.search(r'name="reference" value="([a-f0-9]+)"',stale.text).group(1)
+            updated=client.post(template_path,data=dict(template_data,id=tid,revision=rev,body='New template wording'),follow_redirects=False)
+            assert updated.status_code==303,updated.text
+            assert decide_message(stale_template_ref,'send').status_code==409 and transport.call_count==1
+            assert client.post(communications_url+'/preview',data=template_preview).status_code==409
+            assert 'Actual reviewed wording' in client.get(communications_url+'/original/'+tref).text
+            assert 'New template wording' in client.get(communications_url,params={'template_id':tid}).text
+        receipt_template=client.post(template_path,data=dict(template_data,name='Receipt template',
+            subject='Receipt {{receipt_reference}}',body='Payment: {{payment_amount}} on {{payment_date}}. {{payment_acknowledgement}}'),follow_redirects=False)
+        assert receipt_template.status_code==303,receipt_template.text
+        receipt_tid=re.search(r'edit=([a-f0-9]+)',receipt_template.headers['location']).group(1)
+        assert client.get(communications_url,params={'template_id':receipt_tid}).status_code==409
+        receipt_composed=client.get(communications_url,params={'template_id':receipt_tid,'payment_id':receipt_id})
+        assert receipt_composed.status_code==200 and 'EUR 150.00' in receipt_composed.text and 'DEP-1' in receipt_composed.text
+
+
         # Exercise the genuine MIME composition without contacting any provider.
         from online.webv1_customer_communications import deliver
         with patch('online.webv1_customer_communications.delivery_config',return_value={

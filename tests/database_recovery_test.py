@@ -151,8 +151,21 @@ class RecoveryTests(OperationalJourneyTests):
             self.assertNotIn('company_smtp_settings',inspect(engine).get_table_names())
             with engine.connect() as c:
                 self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0016_font_preferences')
+            command.upgrade(config,'0017_company_smtp')
+            def fail_template(name,*args,**kwargs):
+                result=original_create(name,*args,**kwargs)
+                if name=='email_templates':
+                    raise RuntimeError('Injected failure after template DDL')
+                return result
+            with patch.object(op,'create_table',side_effect=fail_template):
+                with self.assertRaisesRegex(RuntimeError,'Injected failure'):
+                    command.upgrade(config,'head')
+            self.assertNotIn('email_templates',inspect(engine).get_table_names())
+            with engine.connect() as c:
+                self.assertEqual(c.execute(text('SELECT version_num FROM alembic_version')).scalar_one(),'0017_company_smtp')
             command.upgrade(config,'head')
             command.upgrade(config,'head')
+            self.assertIn('email_templates',inspect(engine).get_table_names())
             self.assertIn('company_smtp_settings',inspect(engine).get_table_names())
             with engine.connect() as c:
                 self.assertEqual(c.execute(text('SELECT COUNT(*) FROM company_smtp_settings')).scalar_one(),0)
@@ -186,6 +199,10 @@ class RecoveryTests(OperationalJourneyTests):
                 'port':'465','tls_mode':'implicit','sender':'sender@example.test','username':'test-user',
                 'password':'backup-test-only','enabled':'1'},follow_redirects=False)
             self.assertEqual(smtp.status_code,303,smtp.text)
+        created=self.clients[0].post('/setup/email-templates',data={
+            'csrf':self.csrf(),'name':'Backup template','subject':'Booking {{booking_reference}}',
+            'body':'Hello {{customer_name}}','copy_recipients':'copy@example.test','active':'yes'},follow_redirects=False)
+        self.assertEqual(created.status_code,303,created.text)
         before = self.snapshot()
         if self.db.dialect_name == 'postgresql':
             with self.db.connect() as c:
